@@ -6,7 +6,7 @@ Unlike traditional jobs plugins, players do not need to manually join a job; the
 
 ## What this project is
 
-`UJobs` is a skills/jobs system plugin built for Paper 1.21+ servers. It tracks player actions (like mining, farming, combat, fishing, trading, and more), awards XP and money per configured job action, and presents progression with in-game GUIs, leaderboards, placeholders, boss bars, NPC/hologram integrations, and flexible storage backends (`pdc`, `sqlite`, `mysql`, `postgresql`).
+`UJobs` is a skills/jobs system plugin built for Paper servers from 1.21 up to 26.4. The jar is compiled against the 1.21 API (Java 21), so it keeps running on 1.21.x and also loads on 26.x (which requires Java 25 on the server side). To check compatibility with 26.4, run `mvn clean compile -Ppaper-26` on JDK 25. It tracks player actions (like mining, farming, combat, fishing, trading, and more), awards XP and money per configured job action, and presents progression with in-game GUIs, leaderboards, placeholders, boss bars, NPC/hologram integrations, and flexible storage backends (`pdc`, `sqlite`, `mysql`, `postgresql`).
 
 ## Download
 

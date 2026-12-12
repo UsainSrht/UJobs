@@ -13,6 +13,7 @@
 
     <properties>
         <java.version>21</java.version>
+        <paper.api.version>1.21.11-R0.1-SNAPSHOT</paper.api.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
 
@@ -100,7 +101,7 @@
         <dependency>
             <groupId>io.papermc.paper</groupId>
             <artifactId>paper-api</artifactId>
-            <version>1.21.11-R0.1-SNAPSHOT</version>
+            <version>${paper.api.version}</version>
             <scope>provided</scope>
         </dependency>
         <dependency>
@@ -175,4 +176,16 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <profiles>
+        <!-- Verifies the plugin still compiles against the Minecraft 26.4 Paper API (needs JDK 25).
+             The release jar is built against 1.21.11 (Java 21) and runs on both 1.21.x and 26.x. -->
+        <profile>
+            <id>paper-26</id>
+            <properties>
+                <paper.api.version>26.4.build.64-alpha</paper.api.version>
+                <java.version>25</java.version>
+            </properties>
+        </profile>
+    </profiles>
 </project>
