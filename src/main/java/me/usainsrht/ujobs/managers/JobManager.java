@@ -13,6 +13,8 @@ import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,42 +33,193 @@ public class JobManager {
         this.actionJobMap = new ConcurrentHashMap<>();
     }
 
-    public void loadJobs() {
+    // ------------------------------------------------------------------------------------------------
+    // Addon bookkeeping.
+    //
+    // Everything a third party plugin adds through the API is remembered together with its owner. A rebuild
+    // ({@link #loadJobs()}, which is also what /jobs reload does) re-applies it on top of jobs.yml, and when the owner
+    // is disabled its additions are simply no longer applied: its jobs are hidden, its extra actions/modifications
+    // disappear. Player data and leaderboards of hidden jobs are never touched, they're waiting for the addon to
+    // come back.
+    // ------------------------------------------------------------------------------------------------
+
+    private record JobRegistration(Plugin owner, Job job) {}
+
+    private record ActionContribution(Plugin owner, String jobId, Action action, String value, Job.ActionReward reward) {}
+
+    private record JobModifier(Plugin owner, String jobId, Consumer<Job> modifier) {}
+
+    private final Map<String, JobRegistration> apiJobs = new LinkedHashMap<>();
+    private final List<ActionContribution> contributions = new ArrayList<>();
+    private final List<JobModifier> modifiers = new ArrayList<>();
+
+    /**
+     * (Re)builds the job set: jobs.yml first, then everything addons registered on top. Jobs that are no longer
+     * present are hidden (not deleted), jobs that appeared are shown. Safe to call any number of times.
+     */
+    public synchronized void loadJobs() {
         refreshIgnoredGamemodes();
-        actionJobMap.clear();
 
         ConfigurationSection jobsSection = plugin.getConfigManager().getJobsConfig()
                 .getConfigurationSection("jobs");
 
+        Map<String, Job> desired = new LinkedHashMap<>();
+
         if (jobsSection == null) {
             plugin.getLogger().warning("No jobs section found in config!");
-            return;
-        }
-
-        Map<String, Job> newJobs = new LinkedHashMap<>();
-
-        for (String jobId : jobsSection.getKeys(false)) {
-            try {
-                Job job = loadJob(jobId, jobsSection.getConfigurationSection(jobId));
-                if (job != null) {
-                    newJobs.put(jobId, job);
+        } else {
+            for (String jobId : jobsSection.getKeys(false)) {
+                try {
+                    Job parsed = loadJob(jobId, jobsSection.getConfigurationSection(jobId));
+                    if (parsed == null) continue;
+                    if (apiJobs.containsKey(jobId)) {
+                        continue; // an addon registered this id, it wins over jobs.yml
+                    }
+                    Job existing = jobs.get(jobId);
+                    if (existing != null) {
+                        existing.update(parsed); // keep the instance, other code may hold it
+                        desired.put(jobId, existing);
+                    } else {
+                        desired.put(jobId, parsed);
+                    }
+                } catch (Exception e) {
+                    plugin.getLogger().warning("Failed to load job: " + jobId + " - " + e.getMessage());
+                    e.printStackTrace();
                 }
-            } catch (Exception e) {
-                plugin.getLogger().warning("Failed to load job: " + jobId + " - " + e.getMessage());
-                e.printStackTrace();
             }
         }
 
-        for (Job newJob : newJobs.values()) {
-            Job existingJob = jobs.get(newJob.getId());
-            if (existingJob != null) {
-                existingJob.update(newJob);
-            } else {
-                jobs.put(newJob.getId(), newJob);
+        for (JobRegistration registration : apiJobs.values()) {
+            desired.put(registration.job().getId(), registration.job());
+        }
+
+        applyCustomizations(desired);
+
+        // hide what is gone
+        for (String id : new ArrayList<>(jobs.keySet())) {
+            if (!desired.containsKey(id)) {
+                Job gone = jobs.remove(id);
+                if (plugin.getLeaderboardManager() != null) plugin.getLeaderboardManager().hideJob(gone);
             }
         }
+        // show what is new
+        for (Job job : desired.values()) {
+            Job previous = jobs.put(job.getId(), job);
+            if (plugin.getLeaderboardManager() != null) {
+                if (previous != null && previous != job) plugin.getLeaderboardManager().hideJob(previous);
+                plugin.getLeaderboardManager().ensureJobInCache(job);
+            }
+        }
+
+        rebuildActionIndex();
 
         plugin.getLogger().info("Loaded " + jobs.size() + " jobs successfully!");
+    }
+
+    /** Re-applies addon action contributions and modifiers on the given jobs (idempotent). */
+    private void applyCustomizations(Map<String, Job> targets) {
+        for (ActionContribution contribution : contributions) {
+            Job job = targets.get(contribution.jobId());
+            if (job == null) continue; // job (maybe from another addon) isn't there right now, applies once it is
+            job.addAction(contribution.action(), contribution.value(), contribution.reward());
+            upsertInfoLine(job, contribution.action(), contribution.value(), contribution.reward());
+        }
+        for (JobModifier modifier : modifiers) {
+            Job job = targets.get(modifier.jobId());
+            if (job == null) continue;
+            try {
+                modifier.modifier().accept(job);
+                syncInfoLines(job);
+            } catch (Throwable t) {
+                plugin.getLogger().log(java.util.logging.Level.WARNING,
+                        "A job modifier of " + (modifier.owner() == null ? "an unknown plugin" : modifier.owner().getName())
+                                + " failed on job " + job.getId(), t);
+            }
+        }
+    }
+
+    private void rebuildActionIndex() {
+        Map<Action, Set<String>> index = new HashMap<>();
+        for (Job job : jobs.values()) {
+            for (Action action : job.getActions().keySet()) {
+                index.computeIfAbsent(action, k -> ConcurrentHashMap.newKeySet()).add(job.getId());
+            }
+        }
+        // swap without ever leaving the map empty, listeners on other threads read it while this runs
+        actionJobMap.keySet().retainAll(index.keySet());
+        actionJobMap.putAll(index);
+        for (Action action : index.keySet()) {
+            plugin.ensureActionListener(action);
+        }
+    }
+
+    private void indexJob(Job job) {
+        for (Action action : job.getActions().keySet()) {
+            actionJobMap.computeIfAbsent(action, k -> ConcurrentHashMap.newKeySet()).add(job.getId());
+            plugin.ensureActionListener(action);
+        }
+    }
+
+    private void unindexMissing(Job job) {
+        for (Map.Entry<Action, Set<String>> entry : actionJobMap.entrySet()) {
+            if (!job.hasAction(entry.getKey())) {
+                entry.getValue().remove(job.getId());
+            }
+        }
+        actionJobMap.values().removeIf(Set::isEmpty);
+    }
+
+    private static boolean sameLine(JobInfoLine line, Action action, String value) {
+        return line.getAction().equals(action) && line.getValue().equalsIgnoreCase(value);
+    }
+
+    private void upsertInfoLine(Job job, Action action, String value, Job.ActionReward reward) {
+        job.getInfoLines().removeIf(line -> sameLine(line, action, value));
+        job.getInfoLines().add(new JobInfoLine(action, value, reward));
+    }
+
+    /** Makes the info lines match the job's actions: drops stale lines, adds the missing ones. */
+    private void syncInfoLines(Job job) {
+        job.getInfoLines().removeIf(line -> !job.hasAction(line.getAction(), line.getValue()));
+        for (Map.Entry<Action, Map<String, Job.ActionReward>> entry : job.getActions().entrySet()) {
+            for (Map.Entry<String, Job.ActionReward> valueEntry : entry.getValue().entrySet()) {
+                boolean present;
+                synchronized (job.getInfoLines()) {
+                    present = job.getInfoLines().stream().anyMatch(line -> sameLine(line, entry.getKey(), valueEntry.getKey()));
+                }
+                if (!present) {
+                    job.getInfoLines().add(new JobInfoLine(entry.getKey(), valueEntry.getKey(), valueEntry.getValue()));
+                }
+            }
+        }
+    }
+
+    /** Called when any plugin is disabled: everything it registered is hidden/reverted, its data is kept. */
+    public synchronized void onPluginDisable(Plugin disabled) {
+        if (disabled == null || disabled == plugin) return;
+        boolean changed = apiJobs.values().removeIf(registration -> registration.owner() == disabled);
+        changed |= contributions.removeIf(contribution -> contribution.owner() == disabled);
+        changed |= modifiers.removeIf(modifier -> modifier.owner() == disabled);
+        if (changed) {
+            plugin.getLogger().info("Plugin " + disabled.getName() + " was disabled, hiding the jobs and actions it added (player data is kept).");
+            loadJobs();
+        }
+    }
+
+    /** Best effort: the plugin whose code called into the API, for callers that don't pass their plugin explicitly. */
+    public Plugin resolveCallingPlugin() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(frames -> {
+            for (Iterator<StackWalker.StackFrame> it = frames.iterator(); it.hasNext(); ) {
+                Class<?> declaring = it.next().getDeclaringClass();
+                try {
+                    Plugin provider = JavaPlugin.getProvidingPlugin(declaring);
+                    if (provider != plugin) return provider;
+                } catch (Throwable ignored) {
+                    // not a plugin class (jdk, server, ...)
+                }
+            }
+            return null;
+        });
     }
 
     private Job loadJob(String jobId, ConfigurationSection jobSection) {
@@ -155,7 +308,6 @@ public class JobManager {
                         JobInfoLine infoLine = new JobInfoLine(action, value, actionReward);
                         job.getInfoLines().add(infoLine);
 
-                        actionJobMap.computeIfAbsent(action, k -> ConcurrentHashMap.newKeySet()).add(job.getId());
                     }
                 }
             }
@@ -163,7 +315,24 @@ public class JobManager {
     }
 
     public Job registerJob(Job job) {
+        return registerJob(resolveCallingPlugin(), job);
+    }
+
+    /**
+     * Registers a job owned by {@code owner}. It lives until the owner is disabled or {@link #unregisterJob} is
+     * called; while it is hidden its player data and leaderboard are kept and come back when it is registered again.
+     * A null owner means the job is permanent for this server run.
+     */
+    public Job registerJob(Plugin owner, Job job) {
         if (job == null || job.getId() == null || job.getId().isBlank()) {
+            return null;
+        }
+
+        // player data is stored under the job id (pdc keys), ids that can't be a key would silently lose their data
+        if (org.bukkit.NamespacedKey.fromString(job.getId(), plugin) == null) {
+            plugin.getLogger().warning("Refusing to register job '" + job.getId() + "'"
+                    + (owner != null ? " of " + owner.getName() : "")
+                    + ": ids may only contain lowercase letters, digits and . _ - /");
             return null;
         }
 
@@ -173,19 +342,29 @@ public class JobManager {
             return null;
         }
 
-        jobs.put(job.getId(), job);
+        synchronized (this) {
+            apiJobs.put(job.getId(), new JobRegistration(owner, job));
+            syncInfoLines(job);
 
-        for (Map.Entry<Action, Map<String, Job.ActionReward>> entry : job.getActions().entrySet()) {
-            Action action = entry.getKey();
-            actionJobMap.computeIfAbsent(action, k -> ConcurrentHashMap.newKeySet()).add(job.getId());
-            plugin.ensureActionListener(action);
+            Map<String, Job> single = Map.of(job.getId(), job);
+            applyCustomizations(single);
+
+            Job previous = jobs.put(job.getId(), job);
+            if (plugin.getLeaderboardManager() != null) {
+                if (previous != null && previous != job) plugin.getLeaderboardManager().hideJob(previous);
+                plugin.getLeaderboardManager().ensureJobInCache(job);
+            }
+            if (previous != null && previous != job) unindexAll(previous);
+            indexJob(job);
         }
-
-        if (plugin.getLeaderboardManager() != null) {
-            plugin.getLeaderboardManager().ensureJobInCache(job);
-        }
-
         return job;
+    }
+
+    private void unindexAll(Job job) {
+        for (Set<String> ids : actionJobMap.values()) {
+            ids.remove(job.getId());
+        }
+        actionJobMap.values().removeIf(Set::isEmpty);
     }
 
     public boolean unregisterJob(String jobId) {
@@ -199,11 +378,16 @@ public class JobManager {
             return false;
         }
 
-        jobs.remove(jobId);
-        for (Set<String> jobSet : actionJobMap.values()) {
-            jobSet.remove(jobId);
+        synchronized (this) {
+            if (apiJobs.remove(jobId) != null) {
+                // also reverts to the jobs.yml version of that id, if there is one
+                loadJobs();
+            } else {
+                jobs.remove(jobId);
+                unindexAll(job);
+                if (plugin.getLeaderboardManager() != null) plugin.getLeaderboardManager().hideJob(job);
+            }
         }
-
         return true;
     }
 
@@ -217,47 +401,64 @@ public class JobManager {
     }
 
     public void modifyJob(String jobId, Consumer<Job> modifier) {
+        modifyJob(resolveCallingPlugin(), jobId, modifier);
+    }
+
+    /**
+     * Applies {@code modifier} to the job now and again after every reload, for as long as {@code owner} is enabled.
+     * The consumer must be idempotent. The job doesn't have to exist yet, it is applied once the job appears.
+     */
+    public synchronized void modifyJob(Plugin owner, String jobId, Consumer<Job> modifier) {
         if (jobId == null || modifier == null) return;
+        modifiers.add(new JobModifier(owner, jobId, modifier));
+
         Job job = jobs.get(jobId);
         if (job == null) return;
-
-        modifier.accept(job);
-
-        // Re-index actionJobMap for this job
-        for (Map.Entry<Action, Map<String, Job.ActionReward>> entry : job.getActions().entrySet()) {
-            Action action = entry.getKey();
-            actionJobMap.computeIfAbsent(action, k -> ConcurrentHashMap.newKeySet()).add(job.getId());
-            plugin.ensureActionListener(action);
-        }
+        applyCustomizations(Map.of(jobId, job));
+        indexJob(job);
+        unindexMissing(job);
     }
 
     public void addActionToJob(String jobId, Action action, String value, Job.ActionReward reward) {
+        addActionToJob(resolveCallingPlugin(), jobId, action, value, reward);
+    }
+
+    /**
+     * Adds a reward to a job (replaces an existing one for the same action/value). It is re-applied after reloads and
+     * removed again when {@code owner} is disabled. The job doesn't have to exist yet.
+     */
+    public synchronized void addActionToJob(Plugin owner, String jobId, Action action, String value, Job.ActionReward reward) {
         if (jobId == null || action == null || value == null || reward == null) return;
-        Job job = jobs.get(jobId);
-        if (job == null) return;
 
         ActionRegistry.register(action);
-        job.addAction(action, value, reward);
-        JobInfoLine infoLine = new JobInfoLine(action, value, reward);
-        job.getInfoLines().add(infoLine);
+        contributions.removeIf(c -> c.jobId().equals(jobId) && c.action().equals(action) && c.value().equalsIgnoreCase(value));
+        contributions.add(new ActionContribution(owner, jobId, action, value, reward));
 
+        Job job = jobs.get(jobId);
+        if (job == null) return;
+        job.addAction(action, value, reward);
+        upsertInfoLine(job, action, value, reward);
         actionJobMap.computeIfAbsent(action, k -> ConcurrentHashMap.newKeySet()).add(job.getId());
         plugin.ensureActionListener(action);
     }
 
-    public boolean removeActionFromJob(String jobId, Action action, String value) {
+    public synchronized boolean removeActionFromJob(String jobId, Action action, String value) {
         if (jobId == null || action == null || value == null) return false;
+        boolean hadContribution = contributions.removeIf(c -> c.jobId().equals(jobId) && c.action().equals(action) && c.value().equalsIgnoreCase(value));
         Job job = jobs.get(jobId);
-        if (job == null) return false;
+        if (job == null) return hadContribution;
 
         boolean removed = job.removeAction(action, value);
+        job.getInfoLines().removeIf(line -> sameLine(line, action, value));
         if (!job.hasAction(action)) {
             Set<String> set = actionJobMap.get(action);
             if (set != null) {
                 set.remove(jobId);
+                if (set.isEmpty()) actionJobMap.remove(action);
             }
         }
-        return removed;
+        // note: an action defined in jobs.yml itself comes back on the next /jobs reload
+        return removed || hadContribution;
     }
 
     public Collection<Job> getJobsWithAction(Action action) {

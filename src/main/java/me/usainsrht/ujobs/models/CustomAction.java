@@ -5,6 +5,7 @@ import java.util.Locale;
 public class CustomAction implements Action {
 
     private final String name;
+    private volatile String displayFormat;
 
     public CustomAction(String name) {
         this.name = name != null ? name.toLowerCase(Locale.ROOT) : "";
@@ -13,6 +14,15 @@ public class CustomAction implements Action {
     @Override
     public String getName() {
         return name;
+    }
+
+    @Override
+    public String getDisplayFormat() {
+        return displayFormat;
+    }
+
+    public void setDisplayFormat(String displayFormat) {
+        this.displayFormat = displayFormat;
     }
 
     @Override

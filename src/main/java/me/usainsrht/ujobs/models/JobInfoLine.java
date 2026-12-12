@@ -24,14 +24,20 @@ public class JobInfoLine {
         this.value = value;
         this.reward = reward;
         String line = UJobsPlugin.instance.getConfig().getString("actions." + action.getName().toLowerCase(Locale.ROOT));
+        if (line == null) line = action.getDisplayFormat(); // provided by the action itself (addons)
         if (line == null) {
-            UJobsPlugin.instance.getLogger().severe("Please add " + action.getName().toLowerCase(Locale.ROOT) + " to the config.yml under 'actions:'");
-            line = "<gray>" + action.getName() + "</gray> <value>"; //default value to prevent npe
+            // builtin actions are documented in config.yml; anything else gets a readable generic line
+            line = "<gray>" + action.getName() + "</gray> <value>";
         }
         Component parsed;
         if (action instanceof EntityAction) {
-            EntityType entityType = EntityType.valueOf(value.toUpperCase(Locale.ROOT));
-            parsed = ItemText.format(entityType);
+            EntityType entityType = null;
+            try {
+                entityType = EntityType.valueOf(value.toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException ignored) {
+                // not a vanilla entity type, show the raw value
+            }
+            parsed = entityType != null ? ItemText.format(entityType) : Component.text(value);
         } else if (action instanceof MaterialAction) {
             String numbersRemoved = value.replaceAll("\\d+", "");
             Material material = Material.matchMaterial(numbersRemoved);

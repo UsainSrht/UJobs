@@ -11,6 +11,7 @@ import me.usainsrht.ujobs.storage.Storage;
 import me.usainsrht.ujobs.utils.JobExpUtils;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
@@ -64,7 +65,12 @@ public class UJobsAPIImpl implements UJobsAPI {
 
     @Override
     public @Nullable Job registerJob(Job job) {
-        return plugin.getJobManager().registerJob(job);
+        return plugin.getJobManager().registerJob(plugin.getJobManager().resolveCallingPlugin(), job);
+    }
+
+    @Override
+    public @Nullable Job registerJob(Plugin owner, Job job) {
+        return plugin.getJobManager().registerJob(owner, job);
     }
 
     @Override
@@ -74,7 +80,12 @@ public class UJobsAPIImpl implements UJobsAPI {
 
     @Override
     public void modifyJob(String jobId, Consumer<Job> modifier) {
-        plugin.getJobManager().modifyJob(jobId, modifier);
+        plugin.getJobManager().modifyJob(plugin.getJobManager().resolveCallingPlugin(), jobId, modifier);
+    }
+
+    @Override
+    public void modifyJob(Plugin owner, String jobId, Consumer<Job> modifier) {
+        plugin.getJobManager().modifyJob(owner, jobId, modifier);
     }
 
     @Override
@@ -94,7 +105,12 @@ public class UJobsAPIImpl implements UJobsAPI {
 
     @Override
     public void addActionToJob(String jobId, Action action, String value, Job.ActionReward reward) {
-        plugin.getJobManager().addActionToJob(jobId, action, value, reward);
+        plugin.getJobManager().addActionToJob(plugin.getJobManager().resolveCallingPlugin(), jobId, action, value, reward);
+    }
+
+    @Override
+    public void addActionToJob(Plugin owner, String jobId, Action action, String value, Job.ActionReward reward) {
+        plugin.getJobManager().addActionToJob(owner, jobId, action, value, reward);
     }
 
     @Override

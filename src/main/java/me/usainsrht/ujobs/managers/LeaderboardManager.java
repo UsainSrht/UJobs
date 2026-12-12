@@ -43,6 +43,8 @@ public class LeaderboardManager {
     });
     /** Coalesces bursts of save requests into one write. */
     private final AtomicBoolean savePending = new AtomicBoolean();
+    /** Leaderboards of jobs that are currently not registered (addon missing): job id -> uuid -> {position, level}. */
+    private final Map<String, Map<UUID, int[]>> dormant = new HashMap<>();
 
     public LeaderboardManager(UJobsPlugin plugin) {
         this.plugin = plugin;
@@ -51,12 +53,59 @@ public class LeaderboardManager {
         this.nameCache = new ConcurrentHashMap<>();
     }
 
+    /**
+     * Makes sure the job has a leaderboard. If the job was hidden before (its addon was missing), the leaderboard it
+     * had is restored from the dormant entries, so nothing is lost while an addon is away.
+     */
     public void ensureJobInCache(Job job) {
         if (job == null) return;
         synchronized (leaderboardLock) {
+            if (leaderboardJobCache.containsKey(job)) return;
             int top = plugin.getConfig().getInt("leaderboard.calculate_top", 100);
-            leaderboardJobCache.computeIfAbsent(job, k -> new UUID[top]);
+            UUID[] leaderboard = new UUID[top];
+            Map<UUID, int[]> saved = dormant.remove(job.getId());
+            if (saved != null) {
+                List<Map.Entry<UUID, int[]>> sorted = new ArrayList<>(saved.entrySet());
+                sorted.sort((a, b) -> {
+                    int c = Integer.compare(b.getValue()[1], a.getValue()[1]); // level desc
+                    return c != 0 ? c : Integer.compare(a.getValue()[0], b.getValue()[0]); // then old position
+                });
+                for (int i = 0; i < sorted.size() && i < top; i++) {
+                    Map.Entry<UUID, int[]> entry = sorted.get(i);
+                    leaderboard[i] = entry.getKey();
+                    leaderboardPlayerCache.computeIfAbsent(entry.getKey(), PlayerLeaderboardData::new)
+                            .getLeaderboardStats().put(job, new PlayerLeaderboardData.LeaderboardStats(i, entry.getValue()[1]));
+                }
+            }
+            leaderboardJobCache.put(job, leaderboard);
         }
+    }
+
+    /**
+     * Hides a job's leaderboard (the job went away, e.g. its addon is disabled). The entries are kept dormant and are
+     * still written to leaderboard.yml, they come back with {@link #ensureJobInCache(Job)}.
+     */
+    public void hideJob(Job job) {
+        if (job == null) return;
+        synchronized (leaderboardLock) {
+            UUID[] leaderboard = leaderboardJobCache.remove(job);
+            Map<UUID, int[]> saved = new LinkedHashMap<>();
+            if (leaderboard != null) {
+                for (int i = 0; i < leaderboard.length; i++) {
+                    UUID uuid = leaderboard[i];
+                    if (uuid == null) continue;
+                    PlayerLeaderboardData data = leaderboardPlayerCache.get(uuid);
+                    PlayerLeaderboardData.LeaderboardStats stats = data == null ? null : data.getLeaderboardStats().get(job);
+                    saved.put(uuid, new int[]{i, stats == null ? 0 : stats.getLevel()});
+                }
+            }
+            leaderboardPlayerCache.values().forEach(data -> data.getLeaderboardStats().remove(job));
+            leaderboardPlayerCache.entrySet().removeIf(entry -> entry.getValue().getLeaderboardStats().isEmpty());
+            if (!saved.isEmpty()) {
+                dormant.put(job.getId(), saved);
+            }
+        }
+        requestSave();
     }
 
     public String getPlayerName(UUID uuid) {
@@ -80,6 +129,7 @@ public class LeaderboardManager {
         synchronized (leaderboardLock) {
             leaderboardPlayerCache.clear();
             leaderboardJobCache.clear();
+            dormant.clear();
 
             int top = plugin.getConfig().getInt("leaderboard.calculate_top", 100);
             for (Job job : plugin.getJobManager().getJobs().values()) {
@@ -90,7 +140,22 @@ public class LeaderboardManager {
             if (leaderboardSection == null) return;
             leaderboardSection.getKeys(false).forEach(jobId -> {
                 Job job = plugin.getJobManager().getJobs().get(jobId);
-                if (job == null) return;
+                if (job == null) {
+                    // job of an addon that isn't present right now: keep its entries untouched until it comes back
+                    ConfigurationSection dormantSection = leaderboardSection.getConfigurationSection(jobId);
+                    if (dormantSection != null) {
+                        Map<UUID, int[]> saved = new LinkedHashMap<>();
+                        for (String uuidString : dormantSection.getKeys(false)) {
+                            try {
+                                saved.put(UUID.fromString(uuidString), new int[]{
+                                        dormantSection.getInt(uuidString + ".position", -1),
+                                        dormantSection.getInt(uuidString + ".level", -1)});
+                            } catch (IllegalArgumentException ignored) {}
+                        }
+                        if (!saved.isEmpty()) dormant.put(jobId, saved);
+                    }
+                    return;
+                }
 
                 ConfigurationSection jobSection = yml.getConfigurationSection("leaderboard." + jobId);
                 if (jobSection == null) return;
@@ -166,6 +231,8 @@ public class LeaderboardManager {
                             entries.add(new Entry(job.getId(), uuid.toString(), stats.getPosition(), stats.getLevel()));
                         }
                     }));
+            dormant.forEach((jobId, saved) -> saved.forEach((uuid, v) ->
+                    entries.add(new Entry(jobId, uuid.toString(), v[0], v[1]))));
         }
 
         try {

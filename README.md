@@ -37,6 +37,50 @@ Output jar:
 
 - `target/UJobs-1.0.6.jar`
 
+## Addon API
+
+Other plugins can add jobs, actions and rewards, or modify existing jobs, through `UJobsAPI`. UJobs works with or
+without any addon, and an addon can come and go freely.
+
+```yaml
+# addon's paper-plugin.yml
+dependencies:
+  server:
+    UJobs:
+      load: BEFORE
+      required: true   # or false + a runtime check, if the addon should also work without UJobs
+```
+
+```java
+UJobsAPI api = UJobsAPI.get();
+
+// a new job, shown as long as your plugin is enabled
+Job miner = Job.builder().id("my_miner").name(Component.text("Miner")).icon(Material.IRON_PICKAXE).build();
+api.registerJob(this, miner);
+
+// your own action type, fire it from your own listeners
+Action harvest = Action.custom("my_harvest", "<gray>Harvest</gray> <value>");
+api.registerAction(harvest);
+api.addActionToJob(this, "my_miner", harvest, "wheat", new Job.ActionReward(2.5, 1));
+// ... later, in your listener:
+api.processAction(player, harvest, "wheat", 1);
+
+// extra rewards / tweaks on jobs from jobs.yml or other addons
+api.addActionToJob(this, "farmer", harvest, "carrot", new Job.ActionReward(1, 0));
+api.modifyJob(this, "farmer", job -> job.setLevelEquation("<next_level>*<next_level>*8")); // must be idempotent
+```
+
+What happens when an addon is not there:
+
+- Its jobs are hidden (not in the gui, not earning, no placeholders). Its extra actions and modifications are removed.
+- Player progress, money totals and leaderboard entries of its jobs are **kept** in storage and `leaderboard.yml`,
+  and come back untouched when the addon registers its jobs again, whenever that is.
+- Everything is re-applied after `/jobs reload`.
+- Job ids may only contain lowercase letters, digits and `. _ - /` (they are used as storage keys).
+- Existing `jobs.yml` jobs are never deleted by an addon. Removing an action that is defined in `jobs.yml` only lasts until the next reload.
+
+If you call the overloads without a plugin (`registerJob(job)`), UJobs detects the calling plugin itself.
+
 ## Contribute
 
 Contributions are welcome.

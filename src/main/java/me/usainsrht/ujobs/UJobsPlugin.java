@@ -167,6 +167,7 @@ public final class UJobsPlugin extends JavaPlugin {
         getServer().getPluginManager().registerEvents(new JoinListener(this), this);
         getServer().getPluginManager().registerEvents(new QuitListener(this), this);
         getServer().getPluginManager().registerEvents(new SaveListener(this), this);
+        getServer().getPluginManager().registerEvents(new me.usainsrht.ujobs.listeners.AddonListener(this), this);
 
         // Register job listeners dynamically
         for (me.usainsrht.ujobs.models.Action action : jobManager.getActionJobMap().keySet()) {
