@@ -23,6 +23,7 @@ public class JobManager {
     private final UJobsPlugin plugin;
     private final Map<String, Job> jobs;
     private final Map<Action, Set<String>> actionJobMap;
+    private volatile Set<org.bukkit.GameMode> ignoredGamemodes = Set.of();
 
     public JobManager(UJobsPlugin plugin) {
         this.plugin = plugin;
@@ -31,6 +32,7 @@ public class JobManager {
     }
 
     public void loadJobs() {
+        refreshIgnoredGamemodes();
         actionJobMap.clear();
 
         ConfigurationSection jobsSection = plugin.getConfigManager().getJobsConfig()
@@ -293,11 +295,22 @@ public class JobManager {
         JobExpUtils.processJobExp(player, job, action, value, reward, amount);
     }
 
+    /** Re-reads ignored_gamemodes from the config; the hot path then only does a set lookup. */
+    public void refreshIgnoredGamemodes() {
+        Set<org.bukkit.GameMode> parsed = EnumSet.noneOf(org.bukkit.GameMode.class);
+        for (String name : plugin.getConfig().getStringList("ignored_gamemodes")) {
+            try {
+                parsed.add(org.bukkit.GameMode.valueOf(name.trim().toUpperCase(Locale.ROOT)));
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("Unknown gamemode in ignored_gamemodes: " + name);
+            }
+        }
+        this.ignoredGamemodes = parsed;
+    }
+
     public boolean shouldIgnore(Player player) {
         if (player == null) return true;
-        if (!plugin.getConfig().isSet("ignored_gamemodes")) return false;
-        List<String> ignoredGamemodes = plugin.getConfig().getStringList("ignored_gamemodes");
-        return ignoredGamemodes.contains(player.getGameMode().toString());
+        return ignoredGamemodes.contains(player.getGameMode());
     }
 
     public Job getWeeklyJob() {

@@ -9,6 +9,7 @@ import me.usainsrht.ujobs.models.Job;
 import me.usainsrht.ujobs.models.PlayerJobData;
 import me.usainsrht.ujobs.storage.Storage;
 import me.usainsrht.ujobs.utils.JobExpUtils;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.Nullable;
 
@@ -125,7 +126,15 @@ public class UJobsAPIImpl implements UJobsAPI {
     public void addExp(Player player, Job job, double exp) {
         if (player == null || job == null || exp <= 0) return;
         Job.ActionReward reward = new Job.ActionReward(exp, 0);
-        JobExpUtils.processJobExp(player, job, reward, 1);
+        if (Bukkit.isOwnedByCurrentRegion(player)) {
+            JobExpUtils.processJobExp(player, job, reward, 1);
+        } else {
+            // called from an async/foreign thread: run on the player's own thread like the built-in listeners do
+            plugin.getMorePaperLib().scheduling().entitySpecificScheduler(player).run(
+                    () -> JobExpUtils.processJobExp(player, job, reward, 1),
+                    null
+            );
+        }
     }
 
     @Override

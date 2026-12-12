@@ -68,23 +68,40 @@ public class JobExpUtils {
         List<String> commandsToRun = null;
         YamlMessage messageToSend = null;
 
+        // Phase 1 (locked): read + plain exp gain. No listener is ever called while the monitor is held,
+        // so a slow/blocking event handler can't stall the storage layer or other threads touching these stats.
+        int currentLevel;
+        double currentExp;
+        long requiredExp;
+        boolean wantsLevelUp;
         synchronized (stats) {
-            int currentLevel = stats.getLevel();
-            double currentExp = stats.getExp();
+            currentLevel = stats.getLevel();
+            currentExp = stats.getExp();
             newExp = currentExp + expGain;
+            requiredExp = job.calculateExpForLevel(currentLevel);
+            wantsLevelUp = newExp >= requiredExp;
+            if (!wantsLevelUp) {
+                stats.setExp(newExp);
+            }
+        }
+        newLevel = currentLevel;
 
-            long requiredExp = job.calculateExpForLevel(currentLevel);
+        if (wantsLevelUp) {
+            // Phase 2 (unlocked): fire the (possibly modifying/cancelling) level up event
+            PlayerJobLevelUpEvent levelUpEvent = new PlayerJobLevelUpEvent(
+                    player, job, currentLevel, currentLevel + 1,
+                    new ArrayList<>(job.getLevelUpCommands()), job.getLevelUpMessage(), isAsync
+            );
+            Bukkit.getPluginManager().callEvent(levelUpEvent);
 
-            if (newExp >= requiredExp) {
-                int targetLevel = currentLevel + 1;
-
-                PlayerJobLevelUpEvent levelUpEvent = new PlayerJobLevelUpEvent(
-                        player, job, currentLevel, targetLevel,
-                        new ArrayList<>(job.getLevelUpCommands()), job.getLevelUpMessage(), isAsync
-                );
-                Bukkit.getPluginManager().callEvent(levelUpEvent);
-
-                if (!levelUpEvent.isCancelled()) {
+            // Phase 3 (locked): apply the outcome
+            synchronized (stats) {
+                if (stats.getLevel() != currentLevel || stats.getExp() != currentExp) {
+                    // stats changed while the event was running (another action/thread): keep their result, add our gain
+                    newLevel = stats.getLevel();
+                    newExp = stats.getExp() + expGain;
+                    stats.setExp(newExp);
+                } else if (!levelUpEvent.isCancelled()) {
                     leveledUp = true;
                     newLevel = levelUpEvent.getToLevel();
                     newExp = newExp - requiredExp; // Carry over excess exp
@@ -95,12 +112,9 @@ public class JobExpUtils {
                     commandsToRun = levelUpEvent.getCommands();
                     messageToSend = levelUpEvent.getMessage();
                 } else {
-                    newLevel = currentLevel;
-                    stats.setExp(Math.min(newExp, requiredExp));
+                    newExp = Math.min(newExp, requiredExp);
+                    stats.setExp(newExp);
                 }
-            } else {
-                newLevel = currentLevel;
-                stats.setExp(newExp);
             }
         }
 
@@ -122,7 +136,18 @@ public class JobExpUtils {
 
         // Show boss bar
         if (plugin.getConfig().getBoolean("progress_bossbars", true) && playerData.isProgressBossBar()) {
-            showJobBossBar(player, job, newLevel, newExp, expGain, leveledUp);
+            // boss bars must be touched from the player's own thread, the exp may have been gained from an async caller
+            final int shownLevel = newLevel;
+            final double shownExp = newExp;
+            if (Bukkit.isOwnedByCurrentRegion(player)) {
+                showJobBossBar(player, job, shownLevel, shownExp, expGain, leveledUp);
+            } else {
+                final boolean shownLevelUp = leveledUp;
+                plugin.getMorePaperLib().scheduling().entitySpecificScheduler(player).run(
+                        () -> showJobBossBar(player, job, shownLevel, shownExp, expGain, shownLevelUp),
+                        null
+                );
+            }
         }
     }
 

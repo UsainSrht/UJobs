@@ -2,6 +2,7 @@ package me.usainsrht.ujobs.managers;
 
 import lombok.Getter;
 import me.usainsrht.ujobs.UJobsPlugin;
+import me.usainsrht.ujobs.api.events.PlayerJobLeaderboardUpdateEvent;
 import me.usainsrht.ujobs.models.Job;
 import me.usainsrht.ujobs.models.PlayerJobData;
 import me.usainsrht.ujobs.models.PlayerLeaderboardData;
@@ -22,6 +23,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 
 @Getter
@@ -32,7 +35,14 @@ public class LeaderboardManager {
     private final Map<Job, UUID[]> leaderboardJobCache;
     private final Map<UUID, String> nameCache;
     private final Object leaderboardLock = new Object();
-    private final ExecutorService fileWriteExecutor = Executors.newSingleThreadExecutor();
+    /** Single thread that runs all leaderboard mutations and file writes (so they are naturally ordered). */
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "UJobs-Leaderboard");
+        thread.setDaemon(true);
+        return thread;
+    });
+    /** Coalesces bursts of save requests into one write. */
+    private final AtomicBoolean savePending = new AtomicBoolean();
 
     public LeaderboardManager(UJobsPlugin plugin) {
         this.plugin = plugin;
@@ -123,52 +133,78 @@ public class LeaderboardManager {
         }
     }
 
+    /** Requests a save; never blocks the caller. Safe to call from any thread, requests made in a burst are merged. */
     public void save() {
-        String yamlString;
+        requestSave();
+    }
+
+    private void requestSave() {
+        if (savePending.compareAndSet(false, true)) {
+            submitWorker(() -> {
+                savePending.set(false);
+                saveBlocking();
+            });
+        }
+    }
+
+    /** Worker thread: snapshot under the lock, then build the yaml and write the file without holding it. */
+    private void saveBlocking() {
+        record Entry(String jobId, String uuid, int position, int level) {}
+        List<Entry> entries = new ArrayList<>();
+
         synchronized (leaderboardLock) {
-            YamlConfiguration leaderboardConfig = plugin.getConfigManager().getLeaderboardConfig();
-
-            leaderboardConfig.set("leaderboard", null); // Clear existing leaderboard data
-
             for (Job job : plugin.getJobManager().getJobs().values()) {
                 if (!leaderboardJobCache.containsKey(job) || leaderboardJobCache.get(job) == null || leaderboardJobCache.get(job)[0] == null) {
                     leaderboardJobCache.put(job, createLeaderboard(job));
                 }
             }
 
-            leaderboardPlayerCache.forEach(((uuid, playerLeaderboardData) -> {
-                playerLeaderboardData.getLeaderboardStats().forEach((job, stats) -> {
-                    String path = "leaderboard." + job.getId() + "." + uuid.toString();
-                    leaderboardConfig.set(path + ".position", stats.getPosition());
-                    leaderboardConfig.set(path + ".level", stats.getLevel());
-                });
-            }));
-
-            yamlString = leaderboardConfig.saveToString();
+            leaderboardPlayerCache.forEach((uuid, playerLeaderboardData) ->
+                    playerLeaderboardData.getLeaderboardStats().forEach((job, stats) -> {
+                        // players outside the top list (position -1) are only kept in memory
+                        if (stats.getPosition() >= 0) {
+                            entries.add(new Entry(job.getId(), uuid.toString(), stats.getPosition(), stats.getLevel()));
+                        }
+                    }));
         }
 
-        fileWriteExecutor.submit(() -> {
-            try {
-                File file = new File(plugin.getDataFolder(), "leaderboard.yml");
-                File parent = file.getParentFile();
-                if (parent != null && !parent.exists()) {
-                    parent.mkdirs();
-                }
-                java.nio.file.Files.writeString(file.toPath(), yamlString);
-            } catch (Exception e) {
-                plugin.getLogger().log(java.util.logging.Level.SEVERE, "Failed to save leaderboard.yml asynchronously", e);
+        try {
+            YamlConfiguration leaderboardConfig = plugin.getConfigManager().getLeaderboardConfig();
+            leaderboardConfig.set("leaderboard", null); // Clear existing leaderboard data
+            for (Entry entry : entries) {
+                String path = "leaderboard." + entry.jobId() + "." + entry.uuid();
+                leaderboardConfig.set(path + ".position", entry.position());
+                leaderboardConfig.set(path + ".level", entry.level());
             }
-        });
+            String yamlString = leaderboardConfig.saveToString();
+
+            File file = new File(plugin.getDataFolder(), "leaderboard.yml");
+            File parent = file.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            // write to a temp file and move it over, so a crash mid-write can't leave a truncated leaderboard.yml
+            java.nio.file.Path target = file.toPath();
+            java.nio.file.Path temp = target.resolveSibling("leaderboard.yml.tmp");
+            java.nio.file.Files.writeString(temp, yamlString);
+            try {
+                java.nio.file.Files.move(temp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                java.nio.file.Files.move(temp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            plugin.getLogger().log(java.util.logging.Level.SEVERE, "Failed to save leaderboard.yml", e);
+        }
     }
 
     public void shutdown() {
-        fileWriteExecutor.shutdown();
+        worker.shutdown();
         try {
-            if (!fileWriteExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                fileWriteExecutor.shutdownNow();
+            if (!worker.awaitTermination(5, TimeUnit.SECONDS)) {
+                worker.shutdownNow();
             }
         } catch (InterruptedException e) {
-            fileWriteExecutor.shutdownNow();
+            worker.shutdownNow();
             Thread.currentThread().interrupt();
         }
     }
@@ -249,69 +285,110 @@ public class LeaderboardManager {
         }
     }
 
+    /**
+     * Updates the leaderboard after a player's level changed.
+     *
+     * <p>Threading: the ranking maths run on the leaderboard worker thread under {@link #leaderboardLock}; the lock is
+     * never held while Bukkit events are fired or messages are sent. {@link PlayerJobLeaderboardUpdateEvent} and the
+     * chat/sound messages are dispatched on the global (main) thread, then the worker applies the result.</p>
+     */
     public void checkLeaderboardChange(UUID uuid, Job job, int level) {
-        CompletableFuture.runAsync(() -> {
-            synchronized (leaderboardLock) {
-                UUID[] leaderboard = leaderboardJobCache.get(job);
-                if (leaderboard == null) return;
+        if (uuid == null || job == null) return;
+        submitWorker(() -> evaluateChange(uuid, job, level));
+    }
 
-                // 1. Find current position
-                int currentPos = -1;
-                for (int i = 0; i < leaderboard.length; i++) {
-                    if (uuid.equals(leaderboard[i])) {
-                        currentPos = i;
-                        break;
+    /** Worker thread: decides whether the change affects the top list, asks the main thread to fire the event. */
+    private void evaluateChange(UUID uuid, Job job, int level) {
+        int currentPos;
+        int newPos;
+        int size;
+        synchronized (leaderboardLock) {
+            UUID[] leaderboard = leaderboardJobCache.get(job);
+            if (leaderboard == null) return;
+            currentPos = indexOf(leaderboard, uuid);
+            newPos = insertPosition(leaderboard, uuid, job, level);
+            size = leaderboard.length;
+        }
+
+        if (newPos >= size) {
+            // not in the top: just record the level (and drop the player if they fell out)
+            applyChange(uuid, job, level);
+            return;
+        }
+
+        PlayerJobLeaderboardUpdateEvent event = new PlayerJobLeaderboardUpdateEvent(uuid, job, currentPos, newPos, level, false);
+        runOnGlobalThread(() -> {
+            Bukkit.getPluginManager().callEvent(event);
+            if (!event.isCancelled()) {
+                submitWorker(() -> applyChange(uuid, job, level));
+            }
+        }, () -> submitWorker(() -> applyChange(uuid, job, level))); // plugin shutting down: skip the event
+    }
+
+    /** Index of the first slot a player with this level would take, ignoring the player's own current entry. */
+    private int insertPosition(UUID[] leaderboard, UUID self, Job job, int level) {
+        int pos = 0;
+        for (UUID other : leaderboard) {
+            if (other == null) break;
+            if (other.equals(self)) continue; // the player's own old entry doesn't count
+            if (level > getLevel(other, job)) break;
+            pos++;
+        }
+        return pos;
+    }
+
+    private static int indexOf(UUID[] leaderboard, UUID uuid) {
+        for (int i = 0; i < leaderboard.length; i++) {
+            if (uuid.equals(leaderboard[i])) return i;
+        }
+        return -1;
+    }
+
+    /** Worker thread: mutates the leaderboard under the lock, then hands the notifications to the main thread. */
+    private void applyChange(UUID uuid, Job job, int level) {
+        PositionChange change = null;
+        synchronized (leaderboardLock) {
+            UUID[] leaderboard = leaderboardJobCache.get(job);
+            if (leaderboard == null) return;
+
+            // 1. Find current position
+            int currentPos = indexOf(leaderboard, uuid);
+
+            // 2. Remove from array (shift up)
+            if (currentPos != -1) {
+                for (int i = currentPos; i < leaderboard.length - 1; i++) {
+                    leaderboard[i] = leaderboard[i + 1];
+                    if (leaderboard[i] != null) {
+                        updatePosition(leaderboard[i], job, i);
                     }
                 }
+                leaderboard[leaderboard.length - 1] = null;
+            }
 
-                // 2. Remove from array (shift up)
+            // 3. Update level in cache (or create if new)
+            PlayerLeaderboardData pData = leaderboardPlayerCache.computeIfAbsent(uuid, PlayerLeaderboardData::new);
+            PlayerLeaderboardData.LeaderboardStats stats = pData.getLeaderboardStats().computeIfAbsent(job, k -> new PlayerLeaderboardData.LeaderboardStats(-1, 0));
+            stats.setLevel(level);
+
+            // 4. Find new position
+            int newPos = 0;
+            while (newPos < leaderboard.length) {
+                UUID other = leaderboard[newPos];
+                if (other == null) break;
+                if (level > getLevel(other, job)) break;
+                newPos++;
+            }
+
+            if (newPos >= leaderboard.length) {
+                // Didn't make it. Remove from cache if it was there.
                 if (currentPos != -1) {
-                    for (int i = currentPos; i < leaderboard.length - 1; i++) {
-                        leaderboard[i] = leaderboard[i + 1];
-                        if (leaderboard[i] != null) {
-                            updatePosition(leaderboard[i], job, i);
-                        }
+                    pData.getLeaderboardStats().remove(job);
+                    if (pData.getLeaderboardStats().isEmpty()) {
+                        leaderboardPlayerCache.remove(uuid);
                     }
-                    leaderboard[leaderboard.length - 1] = null;
                 }
-
-                // 3. Update level in cache (or create if new)
-                PlayerLeaderboardData pData = leaderboardPlayerCache.computeIfAbsent(uuid, PlayerLeaderboardData::new);
-                PlayerLeaderboardData.LeaderboardStats stats = pData.getLeaderboardStats().computeIfAbsent(job, k -> new PlayerLeaderboardData.LeaderboardStats(-1, 0));
-                stats.setLevel(level);
-
-                // 4. Find new position
-                int newPos = 0;
-                while (newPos < leaderboard.length) {
-                    UUID other = leaderboard[newPos];
-                    if (other == null) break;
-                    if (level > getLevel(other, job)) break;
-                    newPos++;
-                }
-
-                // 5. Check if qualified
-                if (newPos >= leaderboard.length) {
-                    // Didn't make it. Remove from cache if it was there.
-                    if (currentPos != -1) {
-                        pData.getLeaderboardStats().remove(job);
-                        if (pData.getLeaderboardStats().isEmpty()) {
-                            leaderboardPlayerCache.remove(uuid);
-                        }
-                    }
-                    save();
-                    return;
-                }
-
-                // Fire PlayerJobLeaderboardUpdateEvent
-                me.usainsrht.ujobs.api.events.PlayerJobLeaderboardUpdateEvent updateEvent =
-                        new me.usainsrht.ujobs.api.events.PlayerJobLeaderboardUpdateEvent(uuid, job, currentPos, newPos, level, true);
-                Bukkit.getPluginManager().callEvent(updateEvent);
-                if (updateEvent.isCancelled()) {
-                    return;
-                }
-
-                // 6. Insert (shift down)
-                // Handle the one falling off
+            } else {
+                // 5. Insert (shift down), handling the one falling off the end
                 UUID fallen = leaderboard[leaderboard.length - 1];
                 if (fallen != null) {
                     PlayerLeaderboardData fData = leaderboardPlayerCache.get(fallen);
@@ -332,61 +409,106 @@ public class LeaderboardManager {
                 leaderboard[newPos] = uuid;
                 stats.setPosition(newPos);
 
-                // 7. Messages
                 if (currentPos == -1 || newPos < currentPos) {
-                    String playerName = getPlayerName(uuid);
-                    Player onlinePlayer = Bukkit.getPlayer(uuid);
-                    Set<TagResolver> placeholderSet = new HashSet<>();
-                    placeholderSet.add(Placeholder.component("displayname", onlinePlayer != null ? onlinePlayer.displayName() : Component.text(playerName)));
-                    placeholderSet.add(Placeholder.unparsed("name", playerName));
-                    placeholderSet.add(Formatter.number("level", level));
-                    placeholderSet.add(Formatter.number("position", newPos + 1));
-                    placeholderSet.add(Placeholder.component("job", job.getName()));
-                    try {
-                        placeholderSet.add(Placeholder.styling("primary", job.getName().children().getFirst().color()));
-                        placeholderSet.add(Placeholder.styling("secondary", job.getName().children().getLast().color()));
-                    } catch (Exception ignored) {}
-
-                    boolean parsedOpponentDisplayName = false;
-                    UUID opponent = null;
-                    if (newPos + 1 < leaderboard.length) {
-                        opponent = leaderboard[newPos + 1];
-                    }
-
-                    Player opponentOnline = null;
-                    if (opponent != null) {
-                        String opponentName = getPlayerName(opponent);
-                        opponentOnline = Bukkit.getPlayer(opponent);
-                        try {
-                            Component opponentDisplayName = opponentOnline != null ? opponentOnline.displayName() : Component.text(opponentName);
-                            placeholderSet.add(Placeholder.component("opponent_displayname", opponentDisplayName));
-                            placeholderSet.add(Placeholder.unparsed("opponent_name", opponentName));
-                            parsedOpponentDisplayName = true;
-                        } catch (Exception ignored) {}
-                    }
-
-                    TagResolver[] placeholders = placeholderSet.toArray(new TagResolver[0]);
-
-                    if (opponent != null) {
-                        if (onlinePlayer != null && parsedOpponentDisplayName) {
-                            MessageUtil.send(onlinePlayer, plugin.getConfigManager().getMessage("leaderboard_take_someones_position"), placeholders);
-                        }
-                        if (opponentOnline != null) {
-                            MessageUtil.send(opponentOnline, plugin.getConfigManager().getMessage("leaderboard_your_position_taken"), placeholders);
-                        }
-                    }
-
-                    if (newPos == 0 && opponent != null && parsedOpponentDisplayName) {
-                        MessageUtil.send(plugin.getServer(), plugin.getConfigManager().getMessage("leaderboard_take_lead"), placeholders);
-                    } else if (newPos == 9) {
-                        MessageUtil.send(plugin.getServer(), plugin.getConfigManager().getMessage("leaderboard_get_in_top_10"), placeholders);
-                    }
+                    UUID opponent = newPos + 1 < leaderboard.length ? leaderboard[newPos + 1] : null;
+                    change = new PositionChange(uuid, job, level, newPos, opponent);
                 }
-
-                save();
             }
-        });
+        }
+
+        requestSave();
+
+        if (change != null) {
+            final PositionChange finalChange = change;
+            runOnGlobalThread(() -> notifyPositionChange(finalChange), () -> { });
+        }
     }
+
+    /** Main/global thread: builds and sends the leaderboard messages. */
+    private void notifyPositionChange(PositionChange change) {
+        UUID uuid = change.uuid;
+        Job job = change.job;
+        int level = change.level;
+        int newPos = change.newPos;
+        UUID opponent = change.opponent;
+
+        String playerName = getPlayerName(uuid);
+        Player onlinePlayer = Bukkit.getPlayer(uuid);
+        Set<TagResolver> placeholderSet = new HashSet<>();
+        placeholderSet.add(Placeholder.component("displayname", onlinePlayer != null ? onlinePlayer.displayName() : Component.text(playerName)));
+        placeholderSet.add(Placeholder.unparsed("name", playerName));
+        placeholderSet.add(Formatter.number("level", level));
+        placeholderSet.add(Formatter.number("position", newPos + 1));
+        placeholderSet.add(Placeholder.component("job", job.getName()));
+        try {
+            placeholderSet.add(Placeholder.styling("primary", job.getName().children().getFirst().color()));
+            placeholderSet.add(Placeholder.styling("secondary", job.getName().children().getLast().color()));
+        } catch (Exception ignored) {}
+
+        boolean parsedOpponentDisplayName = false;
+        Player opponentOnline = null;
+        if (opponent != null) {
+            String opponentName = getPlayerName(opponent);
+            opponentOnline = Bukkit.getPlayer(opponent);
+            try {
+                Component opponentDisplayName = opponentOnline != null ? opponentOnline.displayName() : Component.text(opponentName);
+                placeholderSet.add(Placeholder.component("opponent_displayname", opponentDisplayName));
+                placeholderSet.add(Placeholder.unparsed("opponent_name", opponentName));
+                parsedOpponentDisplayName = true;
+            } catch (Exception ignored) {}
+        }
+
+        TagResolver[] placeholders = placeholderSet.toArray(new TagResolver[0]);
+
+        if (opponent != null) {
+            if (onlinePlayer != null && parsedOpponentDisplayName) {
+                MessageUtil.send(onlinePlayer, plugin.getConfigManager().getMessage("leaderboard_take_someones_position"), placeholders);
+            }
+            if (opponentOnline != null) {
+                MessageUtil.send(opponentOnline, plugin.getConfigManager().getMessage("leaderboard_your_position_taken"), placeholders);
+            }
+        }
+
+        if (newPos == 0 && opponent != null && parsedOpponentDisplayName) {
+            MessageUtil.send(plugin.getServer(), plugin.getConfigManager().getMessage("leaderboard_take_lead"), placeholders);
+        } else if (newPos == 9) {
+            MessageUtil.send(plugin.getServer(), plugin.getConfigManager().getMessage("leaderboard_get_in_top_10"), placeholders);
+        }
+    }
+
+    /** Validation blocks on database reads, so it gets the plugin's async pool rather than the leaderboard worker. */
+    private void runValidation(Runnable task) {
+        try {
+            plugin.getAsyncExecutor().execute(task);
+        } catch (RejectedExecutionException ignored) {
+            // shutting down
+        }
+    }
+
+    private void runOnGlobalThread(Runnable task, Runnable fallback) {
+        try {
+            plugin.getMorePaperLib().scheduling().globalRegionalScheduler().run(task);
+        } catch (RuntimeException e) {
+            // scheduler refuses work once the plugin is disabled
+            fallback.run();
+        }
+    }
+
+    private void submitWorker(Runnable task) {
+        try {
+            worker.execute(() -> {
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Leaderboard task failed", t);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // shutting down
+        }
+    }
+
+    private record PositionChange(UUID uuid, Job job, int level, int newPos, UUID opponent) {}
 
     private void updatePosition(UUID uuid, Job job, int position) {
         PlayerLeaderboardData data = leaderboardPlayerCache.get(uuid);
@@ -400,7 +522,7 @@ public class LeaderboardManager {
 
     public void validateAndFixLeaderboard() {
         plugin.getLogger().info("Leaderboard validation: Starting validation task asynchronously...");
-        java.util.concurrent.CompletableFuture.runAsync(() -> {
+        runValidation(() -> {
             try {
                 Map<Job, Set<UUID>> jobToUuids = new HashMap<>();
                 boolean isDatabase = plugin.getStorage() instanceof me.usainsrht.ujobs.storage.DatabaseStorage;
@@ -443,11 +565,12 @@ public class LeaderboardManager {
                             continue; // Will be removed in Phase 3
                         }
                         uuidToName.put(uuid, name);
+                        cachePlayerName(uuid, name); // warm the cache here, so the GUI never resolves names on the main thread
 
                         int level = -1;
                         if (isDatabase) {
                             try {
-                                PlayerJobData jobData = plugin.getStorage().load(uuid).join();
+                                PlayerJobData jobData = plugin.getStorage().peek(uuid).join();
                                 if (jobData != null && jobData.getJobStats().containsKey(job.getId())) {
                                     level = jobData.getJobStats(job.getId()).getLevel();
                                 }

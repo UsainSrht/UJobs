@@ -15,35 +15,91 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
+/**
+ * SQL backed storage.
+ *
+ * <p>Threading model: every database interaction (load, save, forget) for a given player is executed on the same
+ * single-threaded "stripe" executor, chosen by the player's UUID. That gives per-player ordering for free (a quit
+ * save always lands before the load of a quick re-join) without any locking, while different players are spread
+ * over several threads. Nothing here ever runs JDBC on the main/region threads or on the common ForkJoin pool.</p>
+ *
+ * <p>Saves are diffed against the last state known to be in the database, so players whose data did not change
+ * cost nothing and changed players only write the changed rows (upsert).</p>
+ */
 public class DatabaseStorage implements Storage {
 
     private static final String TABLE_NAME = "ujobs_player_jobs";
     private static final String SETTINGS_TABLE_NAME = "ujobs_player_settings";
+    private static final int STRIPES = 4;
 
     private final UJobsPlugin plugin;
     private final HikariDataSource dataSource;
+    private final boolean mysql;
     private final Map<UUID, PlayerJobData> cache;
     private final PDCStorage pdcStorage;
     private final boolean pdcFallback;
-    private final java.util.concurrent.ExecutorService saveExecutor;
+    private final ExecutorService[] stripes;
+    /** Last state known to be persisted in the database. Only touched from the player's stripe thread (or after close). */
+    private final Map<UUID, Snapshot> persisted = new ConcurrentHashMap<>();
+    /** Loads currently running, so concurrent load() calls for one player share a single query. */
+    private final Map<UUID, CompletableFuture<PlayerJobData>> inflightLoads = new ConcurrentHashMap<>();
+    private volatile boolean closed;
 
     public DatabaseStorage(UJobsPlugin plugin, String storageType) {
         this.plugin = plugin;
         this.cache = new ConcurrentHashMap<>();
         this.pdcStorage = new PDCStorage(plugin);
         this.pdcFallback = plugin.getConfig().getBoolean("storage.pdc_fallback", true);
-        this.saveExecutor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        this.mysql = storageType.equalsIgnoreCase("mysql");
+        this.stripes = new ExecutorService[STRIPES];
+        AtomicInteger counter = new AtomicInteger();
+        for (int i = 0; i < STRIPES; i++) {
+            stripes[i] = Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "UJobs-DB-" + counter.incrementAndGet());
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
         this.dataSource = createDataSource(storageType);
         initializeSchema();
     }
+
+    // ------------------------------------------------------------------ executors
+
+    private ExecutorService stripe(UUID uuid) {
+        return stripes[Math.floorMod(uuid.hashCode(), STRIPES)];
+    }
+
+    /** Runs the task on the player's stripe; if the storage is already shutting down it runs inline instead. */
+    private void runOnStripe(UUID uuid, Runnable task) {
+        if (closed) {
+            task.run();
+            return;
+        }
+        try {
+            stripe(uuid).execute(task);
+        } catch (RejectedExecutionException e) {
+            task.run();
+        }
+    }
+
+    // ------------------------------------------------------------------ saving
 
     @Override
     public void save(UUID uuid) {
@@ -59,74 +115,42 @@ public class DatabaseStorage implements Storage {
 
     public void saveAsync(UUID uuid, PlayerJobData playerJobData) {
         if (uuid == null || playerJobData == null) return;
-        saveExecutor.submit(() -> {
-            try {
-                persistPlayerData(uuid, playerJobData);
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to save player data to database for " + uuid, e);
-            }
-        });
-
-        if (pdcFallback) {
-            pdcStorage.set(uuid, playerJobData);
-        }
-    }
-
-    public void saveNow(UUID uuid) {
-        if (uuid == null) {
-            return;
-        }
-
-        PlayerJobData playerJobData = cache.get(uuid);
-        if (playerJobData == null) {
-            return;
-        }
-
-        try {
-            persistPlayerData(uuid, playerJobData);
-        } catch (SQLException e) {
-            plugin.getLogger().log(Level.WARNING, "Failed to synchronously save player data to database for " + uuid, e);
-        }
-
-        if (pdcFallback) {
-            Player player = Bukkit.getPlayer(uuid);
-            if (player != null && player.isOnline()) {
-                pdcStorage.saveNow(player, playerJobData);
-            }
-        }
+        runOnStripe(uuid, () -> persistSafely(uuid, playerJobData));
     }
 
     @Override
     public void save() {
-        Map<UUID, PlayerJobData> snapshot = new HashMap<>(cache);
-        saveExecutor.submit(() -> {
-            for (Map.Entry<UUID, PlayerJobData> entry : snapshot.entrySet()) {
-                try {
-                    persistPlayerData(entry.getKey(), entry.getValue());
-                } catch (SQLException e) {
-                    plugin.getLogger().log(Level.WARNING, "Failed to save player data to database for " + entry.getKey(), e);
-                }
-            }
-        });
-
-        if (pdcFallback) {
-            pdcStorage.save();
+        for (Map.Entry<UUID, PlayerJobData> entry : cache.entrySet()) {
+            saveAsync(entry.getKey(), entry.getValue());
         }
     }
 
+    /** Persists (diffed) and mirrors to PDC when something changed or the database failed. Stripe thread only. */
+    private void persistSafely(UUID uuid, PlayerJobData playerJobData) {
+        boolean mirror;
+        try {
+            mirror = persistPlayerData(uuid, playerJobData);
+        } catch (SQLException e) {
+            plugin.getLogger().log(Level.WARNING, "Failed to save player data to database for " + uuid, e);
+            mirror = true; // database is failing, at least keep the pdc copy current
+        }
+        if (mirror && pdcFallback) {
+            pdcStorage.set(uuid, playerJobData);
+        }
+    }
+
+    /** Blocking save of everything still cached; used on shutdown after the stripes were drained. */
     public void saveSync() {
         for (Map.Entry<UUID, PlayerJobData> entry : cache.entrySet()) {
-            try {
-                persistPlayerData(entry.getKey(), entry.getValue());
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to save player data to database for " + entry.getKey(), e);
-            }
+            persistSafely(entry.getKey(), entry.getValue());
         }
 
         if (pdcFallback) {
             pdcStorage.save();
         }
     }
+
+    // ------------------------------------------------------------------ loading
 
     @Override
     public CompletableFuture<PlayerJobData> load(UUID uuid) {
@@ -139,36 +163,75 @@ public class DatabaseStorage implements Storage {
             return CompletableFuture.completedFuture(cached);
         }
 
-        CompletableFuture<PlayerJobData> future = new CompletableFuture<>();
+        CompletableFuture<PlayerJobData> created = new CompletableFuture<>();
+        CompletableFuture<PlayerJobData> existing = inflightLoads.putIfAbsent(uuid, created);
+        if (existing != null) {
+            return existing;
+        }
 
-        CompletableFuture.supplyAsync(() -> {
+        created.whenComplete((data, error) -> inflightLoads.remove(uuid, created));
+        runOnStripe(uuid, () -> {
             try {
-                PlayerJobData playerJobData = loadPlayerDataFromDatabase(uuid);
+                // may have been loaded by someone else while this task was queued
+                PlayerJobData already = cache.get(uuid);
+                PlayerJobData data = already != null ? already : loadBlocking(uuid);
+                completeLoadFuture(uuid, created, data);
+            } catch (Throwable t) {
+                plugin.getLogger().log(Level.WARNING, "Unexpected failure while loading player data for " + uuid, t);
+                completeLoadFuture(uuid, created, cache.computeIfAbsent(uuid, PlayerJobData::new));
+            }
+        });
+        return created;
+    }
 
-                if (playerJobData.getJobStats().isEmpty() && pdcFallback) {
-                    PlayerJobData fallback = loadFromPdc(uuid);
-                    if (!fallback.getJobStats().isEmpty()) {
-                        try {
-                            if (!playerJobData.isProgressBossBar()) fallback.setProgressBossBar(false);
-                            persistPlayerData(uuid, fallback);
-                            playerJobData = fallback;
-                        } catch (SQLException e) {
-                            plugin.getLogger().log(Level.WARNING, "Failed to migrate PDC data to database for " + uuid, e);
-                        }
+    @Override
+    public CompletableFuture<PlayerJobData> peek(UUID uuid) {
+        if (uuid == null) {
+            return CompletableFuture.completedFuture(new PlayerJobData(new UUID(0L, 0L)));
+        }
+        PlayerJobData cached = cache.get(uuid);
+        if (cached != null) {
+            return CompletableFuture.completedFuture(cached);
+        }
+        CompletableFuture<PlayerJobData> future = new CompletableFuture<>();
+        runOnStripe(uuid, () -> {
+            try {
+                PlayerJobData again = cache.get(uuid);
+                future.complete(again != null ? again : loadPlayerDataFromDatabase(uuid));
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        });
+        return future;
+    }
+
+    private PlayerJobData loadBlocking(UUID uuid) {
+        PlayerJobData playerJobData;
+        try {
+            playerJobData = loadPlayerDataFromDatabase(uuid);
+
+            if (playerJobData.getJobStats().isEmpty() && pdcFallback) {
+                PlayerJobData fallback = loadFromPdc(uuid);
+                if (!fallback.getJobStats().isEmpty()) {
+                    try {
+                        if (!playerJobData.isProgressBossBar()) fallback.setProgressBossBar(false);
+                        persistPlayerData(uuid, fallback);
+                        playerJobData = fallback;
+                    } catch (SQLException e) {
+                        plugin.getLogger().log(Level.WARNING, "Failed to migrate PDC data to database for " + uuid, e);
                     }
                 }
-
-                cache.put(uuid, playerJobData);
-                return playerJobData;
-            } catch (SQLException e) {
-                plugin.getLogger().log(Level.WARNING, "Failed to load player data from database for " + uuid, e);
-                PlayerJobData fallback = pdcFallback ? loadFromPdc(uuid) : new PlayerJobData(uuid);
-                cache.put(uuid, fallback);
-                return fallback;
             }
-        }).thenAccept(data -> completeLoadFuture(uuid, future, data));
 
-        return future;
+            // what we hold now equals what is in the database
+            persisted.putIfAbsent(uuid, Snapshot.of(playerJobData));
+        } catch (SQLException e) {
+            plugin.getLogger().log(Level.WARNING, "Failed to load player data from database for " + uuid, e);
+            playerJobData = pdcFallback ? loadFromPdc(uuid) : new PlayerJobData(uuid);
+        }
+
+        PlayerJobData previous = cache.putIfAbsent(uuid, playerJobData);
+        return previous != null ? previous : playerJobData;
     }
 
     @Override
@@ -200,7 +263,7 @@ public class DatabaseStorage implements Storage {
         }
         removeFromCache(uuid);
 
-        CompletableFuture.runAsync(() -> {
+        runOnStripe(uuid, () -> {
             try (Connection connection = dataSource.getConnection();
                  PreparedStatement delete = connection.prepareStatement("DELETE FROM " + TABLE_NAME + " WHERE uuid = ?");
                  PreparedStatement deleteSettings = connection.prepareStatement("DELETE FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?")) {
@@ -208,6 +271,7 @@ public class DatabaseStorage implements Storage {
                 delete.executeUpdate();
                 deleteSettings.setString(1, uuid.toString());
                 deleteSettings.executeUpdate();
+                persisted.remove(uuid);
             } catch (SQLException e) {
                 plugin.getLogger().log(Level.WARNING, "Failed to remove player data from database for " + uuid, e);
             }
@@ -224,6 +288,8 @@ public class DatabaseStorage implements Storage {
             return;
         }
         cache.remove(uuid);
+        // queued behind any pending save of this player, so the snapshot is dropped only after it was used
+        runOnStripe(uuid, () -> persisted.remove(uuid));
         if (pdcFallback) {
             pdcStorage.removeFromCache(uuid);
         }
@@ -236,16 +302,24 @@ public class DatabaseStorage implements Storage {
 
     @Override
     public void close() {
-        saveSync();
-        saveExecutor.shutdown();
-        try {
-            if (!saveExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                saveExecutor.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            saveExecutor.shutdownNow();
-            Thread.currentThread().interrupt();
+        // drain queued loads/saves first so nothing is written after the pool closes
+        closed = true;
+        for (ExecutorService stripe : stripes) {
+            stripe.shutdown();
         }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        for (ExecutorService stripe : stripes) {
+            try {
+                long remaining = Math.max(0, deadline - System.nanoTime());
+                if (!stripe.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+                    stripe.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                stripe.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+        saveSync();
         dataSource.close();
     }
 
@@ -352,28 +426,28 @@ public class DatabaseStorage implements Storage {
         PlayerJobData playerJobData = new PlayerJobData(uuid);
 
         String sql = "SELECT job_id, job_level, job_exp, total_money FROM " + TABLE_NAME + " WHERE uuid = ?";
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement select = connection.prepareStatement(sql)) {
-            select.setString(1, uuid.toString());
+        String settingsSql = "SELECT progress_bossbar_disabled FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?";
+        try (Connection connection = dataSource.getConnection()) {
+            try (PreparedStatement select = connection.prepareStatement(sql)) {
+                select.setString(1, uuid.toString());
 
-            try (ResultSet resultSet = select.executeQuery()) {
-                while (resultSet.next()) {
-                    String jobId = resultSet.getString("job_id");
-                    int level = resultSet.getInt("job_level");
-                    double exp = resultSet.getDouble("job_exp");
-                    double totalMoney = resultSet.getDouble("total_money");
-                    playerJobData.setJobStats(jobId, new PlayerJobData.JobStats(level, exp, totalMoney));
+                try (ResultSet resultSet = select.executeQuery()) {
+                    while (resultSet.next()) {
+                        String jobId = resultSet.getString("job_id");
+                        int level = resultSet.getInt("job_level");
+                        double exp = resultSet.getDouble("job_exp");
+                        double totalMoney = resultSet.getDouble("total_money");
+                        playerJobData.setJobStats(jobId, new PlayerJobData.JobStats(level, exp, totalMoney));
+                    }
                 }
             }
-        }
 
-        String settingsSql = "SELECT progress_bossbar_disabled FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?";
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement select = connection.prepareStatement(settingsSql)) {
-            select.setString(1, uuid.toString());
-            try (ResultSet resultSet = select.executeQuery()) {
-                if (resultSet.next()) {
-                    playerJobData.setProgressBossBar(resultSet.getInt("progress_bossbar_disabled") == 0);
+            try (PreparedStatement select = connection.prepareStatement(settingsSql)) {
+                select.setString(1, uuid.toString());
+                try (ResultSet resultSet = select.executeQuery()) {
+                    if (resultSet.next()) {
+                        playerJobData.setProgressBossBar(resultSet.getInt("progress_bossbar_disabled") == 0);
+                    }
                 }
             }
         }
@@ -381,48 +455,108 @@ public class DatabaseStorage implements Storage {
         return playerJobData;
     }
 
-    private void persistPlayerData(UUID uuid, PlayerJobData playerJobData) throws SQLException {
-        String deleteSql = "DELETE FROM " + TABLE_NAME + " WHERE uuid = ?";
-        String insertSql = "INSERT INTO " + TABLE_NAME + " (uuid, job_id, job_level, job_exp, total_money) VALUES (?, ?, ?, ?, ?)";
+    private String upsertSql() {
+        if (mysql) {
+            return "INSERT INTO " + TABLE_NAME + " (uuid, job_id, job_level, job_exp, total_money) VALUES (?, ?, ?, ?, ?) "
+                    + "ON DUPLICATE KEY UPDATE job_level = VALUES(job_level), job_exp = VALUES(job_exp), total_money = VALUES(total_money)";
+        }
+        // sqlite (3.24+) and postgresql
+        return "INSERT INTO " + TABLE_NAME + " (uuid, job_id, job_level, job_exp, total_money) VALUES (?, ?, ?, ?, ?) "
+                + "ON CONFLICT (uuid, job_id) DO UPDATE SET job_level = excluded.job_level, job_exp = excluded.job_exp, total_money = excluded.total_money";
+    }
+
+    /**
+     * Writes only what changed since the last persisted state of this player (everything, if that state is unknown).
+     * Must run on the player's stripe thread.
+     *
+     * @return true if anything was written
+     */
+    private boolean persistPlayerData(UUID uuid, PlayerJobData playerJobData) throws SQLException {
+        Snapshot previous = persisted.get(uuid);
+        Snapshot current = Snapshot.of(playerJobData);
+
+        List<String> upserts = new ArrayList<>();
+        List<String> deletes = new ArrayList<>();
+        for (Map.Entry<String, double[]> entry : current.rows.entrySet()) {
+            double[] old = previous == null ? null : previous.rows.get(entry.getKey());
+            if (old == null || !Arrays.equals(old, entry.getValue())) {
+                upserts.add(entry.getKey());
+            }
+        }
+        if (previous != null) {
+            for (String jobId : previous.rows.keySet()) {
+                if (!current.rows.containsKey(jobId)) deletes.add(jobId);
+            }
+        }
+        boolean settingsChanged = previous == null || previous.progressBossBar != current.progressBossBar;
+        boolean replaceAll = previous == null;
+
+        if (!replaceAll && upserts.isEmpty() && deletes.isEmpty() && !settingsChanged) {
+            return false;
+        }
 
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
-
-            try (PreparedStatement delete = connection.prepareStatement(deleteSql)) {
-                delete.setString(1, uuid.toString());
-                delete.executeUpdate();
-            }
-
-            try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
-                for (Map.Entry<String, PlayerJobData.JobStats> entry : playerJobData.getJobStats().entrySet()) {
-                    PlayerJobData.JobStats stats = entry.getValue();
-                    if (stats.getLevel() == 0 && stats.getExp() == 0 && stats.getTotalMoney() == 0) {
-                        continue;
+            try {
+                if (replaceAll) {
+                    // unknown database state: start from a clean slate for this player
+                    try (PreparedStatement delete = connection.prepareStatement("DELETE FROM " + TABLE_NAME + " WHERE uuid = ?")) {
+                        delete.setString(1, uuid.toString());
+                        delete.executeUpdate();
                     }
-                    insert.setString(1, uuid.toString());
-                    insert.setString(2, entry.getKey());
-                    insert.setInt(3, stats.getLevel());
-                    insert.setDouble(4, stats.getExp());
-                    insert.setDouble(5, stats.getTotalMoney());
-                    insert.addBatch();
+                } else if (!deletes.isEmpty()) {
+                    try (PreparedStatement delete = connection.prepareStatement("DELETE FROM " + TABLE_NAME + " WHERE uuid = ? AND job_id = ?")) {
+                        for (String jobId : deletes) {
+                            delete.setString(1, uuid.toString());
+                            delete.setString(2, jobId);
+                            delete.addBatch();
+                        }
+                        delete.executeBatch();
+                    }
                 }
-                insert.executeBatch();
-            }
 
-            try (PreparedStatement deleteSettings = connection.prepareStatement("DELETE FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?")) {
-                deleteSettings.setString(1, uuid.toString());
-                deleteSettings.executeUpdate();
-            }
-            if (!playerJobData.isProgressBossBar()) {
-                try (PreparedStatement insertSettings = connection.prepareStatement(
-                        "INSERT INTO " + SETTINGS_TABLE_NAME + " (uuid, progress_bossbar_disabled) VALUES (?, 1)")) {
-                    insertSettings.setString(1, uuid.toString());
-                    insertSettings.executeUpdate();
+                if (!upserts.isEmpty()) {
+                    try (PreparedStatement upsert = connection.prepareStatement(upsertSql())) {
+                        for (String jobId : upserts) {
+                            double[] row = current.rows.get(jobId);
+                            upsert.setString(1, uuid.toString());
+                            upsert.setString(2, jobId);
+                            upsert.setInt(3, (int) row[0]);
+                            upsert.setDouble(4, row[1]);
+                            upsert.setDouble(5, row[2]);
+                            upsert.addBatch();
+                        }
+                        upsert.executeBatch();
+                    }
                 }
-            }
 
-            connection.commit();
+                if (settingsChanged) {
+                    try (PreparedStatement deleteSettings = connection.prepareStatement("DELETE FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?")) {
+                        deleteSettings.setString(1, uuid.toString());
+                        deleteSettings.executeUpdate();
+                    }
+                    if (!current.progressBossBar) {
+                        try (PreparedStatement insertSettings = connection.prepareStatement(
+                                "INSERT INTO " + SETTINGS_TABLE_NAME + " (uuid, progress_bossbar_disabled) VALUES (?, 1)")) {
+                            insertSettings.setString(1, uuid.toString());
+                            insertSettings.executeUpdate();
+                        }
+                    }
+                }
+
+                connection.commit();
+            } catch (SQLException e) {
+                try {
+                    connection.rollback();
+                } catch (SQLException ignored) {
+                    // connection is unusable, the original failure is what matters
+                }
+                throw e;
+            }
         }
+
+        persisted.put(uuid, current);
+        return true;
     }
 
     private PlayerJobData loadFromPdc(UUID uuid) {
@@ -434,18 +568,50 @@ public class DatabaseStorage implements Storage {
     }
 
     private void completeLoadFuture(UUID uuid, CompletableFuture<PlayerJobData> future, PlayerJobData data) {
-        if (uuid == null) {
+        if (uuid == null || closed) {
             future.complete(data);
             return;
         }
         Player player = Bukkit.getPlayer(uuid);
         if (player != null && player.isOnline()) {
-            plugin.getMorePaperLib().scheduling().entitySpecificScheduler(player).run(
-                    () -> future.complete(data),
-                    () -> future.complete(data)
-            );
+            try {
+                // continuations (gui fill etc.) expect to run on the player's own thread
+                plugin.getMorePaperLib().scheduling().entitySpecificScheduler(player).run(
+                        () -> future.complete(data),
+                        () -> future.complete(data)
+                );
+            } catch (RuntimeException e) {
+                future.complete(data);
+            }
             return;
         }
         future.complete(data);
+    }
+
+    /** Immutable copy of the persistable part of a player's data. rows: job id -> {level, exp, totalMoney}. */
+    private static final class Snapshot {
+        final Map<String, double[]> rows;
+        final boolean progressBossBar;
+
+        private Snapshot(Map<String, double[]> rows, boolean progressBossBar) {
+            this.rows = rows;
+            this.progressBossBar = progressBossBar;
+        }
+
+        static Snapshot of(PlayerJobData data) {
+            Map<String, double[]> rows = new HashMap<>();
+            for (Map.Entry<String, PlayerJobData.JobStats> entry : data.getJobStats().entrySet()) {
+                PlayerJobData.JobStats stats = entry.getValue();
+                double[] row;
+                synchronized (stats) { // same monitor the exp pipeline uses, so level/exp are read consistently
+                    row = new double[]{stats.getLevel(), stats.getExp(), stats.getTotalMoney()};
+                }
+                if (row[0] == 0 && row[1] == 0 && row[2] == 0) {
+                    continue; // empty stats are not stored
+                }
+                rows.put(entry.getKey(), row);
+            }
+            return new Snapshot(rows, data.isProgressBossBar());
+        }
     }
 }

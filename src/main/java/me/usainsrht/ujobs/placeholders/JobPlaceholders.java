@@ -122,7 +122,12 @@ public class JobPlaceholders extends PlaceholderExpansion {
             }
         } else if (param[0].equalsIgnoreCase("leaderboard")) {
             if (param.length < 4) return null;
-            int position = Integer.parseInt(param[3]);
+            int position;
+            try {
+                position = Integer.parseInt(param[3]);
+            } catch (NumberFormatException e) {
+                return null;
+            }
             UUID target = plugin.getLeaderboardManager().getPlayerByPosition(position - 1, job);
             if (target == null) return "?";
             if (param[1].equalsIgnoreCase("name")) {

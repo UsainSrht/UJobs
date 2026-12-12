@@ -51,6 +51,9 @@ public final class UJobsPlugin extends JavaPlugin {
     private NPCManager npcManager;
     private final java.util.Set<me.usainsrht.ujobs.models.Action> registeredActionListeners = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+    /** Dedicated pool for blocking work (database loads, leaderboard validation). Never the common ForkJoinPool. */
+    private volatile java.util.concurrent.ExecutorService asyncExecutor;
+
     public static UJobsPlugin getInstance() {
         return instance;
     }
@@ -62,6 +65,7 @@ public final class UJobsPlugin extends JavaPlugin {
         // Initialize Adventure API
         this.miniMessage = MiniMessage.miniMessage();
         this.morePaperLib = new MorePaperLib(this);
+        this.asyncExecutor = createAsyncExecutor();
 
         saveDefaultConfig();
 
@@ -90,6 +94,19 @@ public final class UJobsPlugin extends JavaPlugin {
     @Override
     public void onDisable() {
 
+        // Let in-flight loads/validation finish first so everything they cached gets saved below
+        if (asyncExecutor != null) {
+            asyncExecutor.shutdown();
+            try {
+                if (!asyncExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    asyncExecutor.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                asyncExecutor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+
         // Save all data
         if (storage != null) {
             if (storage instanceof PDCStorage pdcStorage) {
@@ -109,6 +126,16 @@ public final class UJobsPlugin extends JavaPlugin {
         }
 
         getLogger().info("UJobs has been disabled!");
+    }
+
+    private java.util.concurrent.ExecutorService createAsyncExecutor() {
+        int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        java.util.concurrent.atomic.AtomicInteger counter = new java.util.concurrent.atomic.AtomicInteger();
+        return java.util.concurrent.Executors.newFixedThreadPool(threads, runnable -> {
+            Thread thread = new Thread(runnable, "UJobs-Async-" + counter.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
     }
 
     private void initializeManagers() {

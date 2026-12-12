@@ -15,6 +15,14 @@ public interface Storage {
 
     CompletableFuture<PlayerJobData> load(UUID uuid);
 
+    /**
+     * Reads a player's data without putting it in the cache (for offline lookups such as leaderboard validation).
+     * Returns the cached instance if there is one. Backends without a cheap offline read just fall back to {@link #load}.
+     */
+    default CompletableFuture<PlayerJobData> peek(UUID uuid) {
+        return load(uuid);
+    }
+
     boolean isCached(UUID uuid);
 
     @Nullable PlayerJobData getCached(UUID uuid);
