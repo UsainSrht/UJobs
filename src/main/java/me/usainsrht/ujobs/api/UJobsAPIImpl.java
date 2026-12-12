@@ -152,6 +152,28 @@ public class UJobsAPIImpl implements UJobsAPI {
     }
 
     @Override
+    public boolean isProgressBossBarEnabled(UUID uuid) {
+        PlayerJobData data = plugin.getStorage().getCached(uuid);
+        return data == null || data.isProgressBossBar();
+    }
+
+    @Override
+    public boolean setProgressBossBarEnabled(Player player, boolean enabled) {
+        if (player == null) return false;
+        PlayerJobData data = plugin.getStorage().getCached(player.getUniqueId());
+        if (data == null) return false;
+        data.setProgressBossBar(enabled);
+        if (!enabled) {
+            plugin.getMorePaperLib().scheduling().entitySpecificScheduler(player).run(
+                    () -> plugin.getBossBarManager().hideProgressBossBars(player),
+                    null
+            );
+        }
+        plugin.getStorage().save(player.getUniqueId());
+        return true;
+    }
+
+    @Override
     public void setLevel(Player player, String jobId, int level) {
         Job job = getJob(jobId);
         if (job != null) {

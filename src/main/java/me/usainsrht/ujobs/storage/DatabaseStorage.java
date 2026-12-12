@@ -26,6 +26,7 @@ import java.util.logging.Level;
 public class DatabaseStorage implements Storage {
 
     private static final String TABLE_NAME = "ujobs_player_jobs";
+    private static final String SETTINGS_TABLE_NAME = "ujobs_player_settings";
 
     private final UJobsPlugin plugin;
     private final HikariDataSource dataSource;
@@ -148,6 +149,7 @@ public class DatabaseStorage implements Storage {
                     PlayerJobData fallback = loadFromPdc(uuid);
                     if (!fallback.getJobStats().isEmpty()) {
                         try {
+                            if (!playerJobData.isProgressBossBar()) fallback.setProgressBossBar(false);
                             persistPlayerData(uuid, fallback);
                             playerJobData = fallback;
                         } catch (SQLException e) {
@@ -200,9 +202,12 @@ public class DatabaseStorage implements Storage {
 
         CompletableFuture.runAsync(() -> {
             try (Connection connection = dataSource.getConnection();
-                 PreparedStatement delete = connection.prepareStatement("DELETE FROM " + TABLE_NAME + " WHERE uuid = ?")) {
+                 PreparedStatement delete = connection.prepareStatement("DELETE FROM " + TABLE_NAME + " WHERE uuid = ?");
+                 PreparedStatement deleteSettings = connection.prepareStatement("DELETE FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?")) {
                 delete.setString(1, uuid.toString());
                 delete.executeUpdate();
+                deleteSettings.setString(1, uuid.toString());
+                deleteSettings.executeUpdate();
             } catch (SQLException e) {
                 plugin.getLogger().log(Level.WARNING, "Failed to remove player data from database for " + uuid, e);
             }
@@ -327,9 +332,17 @@ public class DatabaseStorage implements Storage {
                 + "PRIMARY KEY (uuid, job_id)"
                 + ")";
 
+        // one row per player, only stored while the progress bossbar is disabled
+        String createSettingsSql = "CREATE TABLE IF NOT EXISTS " + SETTINGS_TABLE_NAME + " ("
+                + "uuid VARCHAR(36) NOT NULL,"
+                + "progress_bossbar_disabled INT NOT NULL,"
+                + "PRIMARY KEY (uuid)"
+                + ")";
+
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
             statement.execute(createSql);
+            statement.execute(createSettingsSql);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize database schema", e);
         }
@@ -350,6 +363,17 @@ public class DatabaseStorage implements Storage {
                     double exp = resultSet.getDouble("job_exp");
                     double totalMoney = resultSet.getDouble("total_money");
                     playerJobData.setJobStats(jobId, new PlayerJobData.JobStats(level, exp, totalMoney));
+                }
+            }
+        }
+
+        String settingsSql = "SELECT progress_bossbar_disabled FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?";
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement select = connection.prepareStatement(settingsSql)) {
+            select.setString(1, uuid.toString());
+            try (ResultSet resultSet = select.executeQuery()) {
+                if (resultSet.next()) {
+                    playerJobData.setProgressBossBar(resultSet.getInt("progress_bossbar_disabled") == 0);
                 }
             }
         }
@@ -383,6 +407,18 @@ public class DatabaseStorage implements Storage {
                     insert.addBatch();
                 }
                 insert.executeBatch();
+            }
+
+            try (PreparedStatement deleteSettings = connection.prepareStatement("DELETE FROM " + SETTINGS_TABLE_NAME + " WHERE uuid = ?")) {
+                deleteSettings.setString(1, uuid.toString());
+                deleteSettings.executeUpdate();
+            }
+            if (!playerJobData.isProgressBossBar()) {
+                try (PreparedStatement insertSettings = connection.prepareStatement(
+                        "INSERT INTO " + SETTINGS_TABLE_NAME + " (uuid, progress_bossbar_disabled) VALUES (?, 1)")) {
+                    insertSettings.setString(1, uuid.toString());
+                    insertSettings.executeUpdate();
+                }
             }
 
             connection.commit();

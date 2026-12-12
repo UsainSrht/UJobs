@@ -121,7 +121,7 @@ public class JobExpUtils {
         }
 
         // Show boss bar
-        if (plugin.getConfig().getBoolean("progress_bossbars", true)) {
+        if (plugin.getConfig().getBoolean("progress_bossbars", true) && playerData.isProgressBossBar()) {
             showJobBossBar(player, job, newLevel, newExp, expGain, leveledUp);
         }
     }

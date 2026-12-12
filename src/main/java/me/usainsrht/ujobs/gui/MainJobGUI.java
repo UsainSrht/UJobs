@@ -4,6 +4,7 @@ import lombok.Getter;
 import me.usainsrht.ujobs.UJobsPlugin;
 import me.usainsrht.ujobs.models.Job;
 import me.usainsrht.ujobs.models.PlayerJobData;
+import me.usainsrht.ujobs.utils.MessageUtil;
 import me.usainsrht.ujobs.utils.ProgressBarUtil;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.TextColor;
@@ -35,6 +36,7 @@ public class MainJobGUI implements JobGUI {
     public UUID uuid;
 
     public static final NamespacedKey jobKey = new NamespacedKey("ujobs", "job_id");
+    public static final NamespacedKey bossBarToggleKey = new NamespacedKey("ujobs", "bossbar_toggle");
 
     public MainJobGUI(UJobsPlugin plugin, UUID uuid) {
         this.plugin = plugin;
@@ -79,7 +81,26 @@ public class MainJobGUI implements JobGUI {
 
     }
 
+    public void fillBossBarButton(boolean enabled) {
+        String path = "gui.bossbar_toggle." + (enabled ? "enabled" : "disabled");
+        Material material = Material.matchMaterial(plugin.getConfig().getString(path + ".material", enabled ? "LIME_DYE" : "GRAY_DYE"));
+        if (material == null || !material.isItem()) return;
+        ItemStack button = new ItemStack(material);
+        button.editMeta(meta -> {
+            meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
+            meta.displayName(plugin.getMiniMessage().deserialize(plugin.getConfig().getString(path + ".name", "<yellow>XP Bossbar"))
+                    .decorationIfAbsent(TextDecoration.ITALIC, TextDecoration.State.FALSE));
+            List<Component> lore = new ArrayList<>();
+            plugin.getConfig().getStringList(path + ".lore").forEach(line -> lore.add(plugin.getMiniMessage().deserialize(line)
+                    .decorationIfAbsent(TextDecoration.ITALIC, TextDecoration.State.FALSE)));
+            meta.lore(lore);
+            meta.getPersistentDataContainer().set(bossBarToggleKey, PersistentDataType.BYTE, (byte) 1);
+        });
+        inventory.setItem(inventory.getSize() - 5, button);
+    }
+
     public void fill(UJobsPlugin plugin, PlayerJobData playerJobData) {
+        fillBossBarButton(playerJobData.isProgressBossBar());
         int i = 1;
         int baseSlot = 9;
         for (Job job : plugin.getJobManager().getJobs().values()) {
@@ -164,6 +185,15 @@ public class MainJobGUI implements JobGUI {
 
         ItemStack itemStack = e.getCurrentItem();
         if (itemStack == null || itemStack.getType() == Material.AIR) return;
+        if (itemStack.getItemMeta() != null && itemStack.getItemMeta().getPersistentDataContainer().has(bossBarToggleKey)) {
+            // always toggles the clicking player's own setting
+            boolean enabled = !plugin.getApi().isProgressBossBarEnabled(player.getUniqueId());
+            if (plugin.getApi().setProgressBossBarEnabled(player, enabled)) {
+                fillBossBarButton(enabled);
+                MessageUtil.send(player, plugin.getConfigManager().getMessage(enabled ? "bossbar_enabled" : "bossbar_disabled"));
+            }
+            return;
+        }
         if (itemStack.getItemMeta() != null && itemStack.getItemMeta().getPersistentDataContainer().has(jobKey)) {
             UUID viewerUuid = uuid != null ? uuid : player.getUniqueId();
             if (e.getClick().isLeftClick()) {

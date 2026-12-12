@@ -84,6 +84,13 @@ public class BossBarManager {
         }
     }
 
+    /** Hides every currently shown "+xp" progress bossbar (keyed by job id) of the player. */
+    public void hideProgressBossBars(Player player) {
+        for (String jobId : plugin.getJobManager().getJobs().keySet()) {
+            hideBossBar(player, jobId);
+        }
+    }
+
     public void removePlayerBossBars(Player player) {
         UUID playerId = player.getUniqueId();
         Map<String, BossBarData> bossBars = playerBossBars.remove(playerId);

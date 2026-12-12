@@ -2,6 +2,7 @@ package me.usainsrht.ujobs.commands;
 
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.LiteralMessage;
+import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -18,6 +19,7 @@ import me.usainsrht.ujobs.utils.JobExpUtils;
 import me.usainsrht.ujobs.utils.MessageUtil;
 import me.usainsrht.ujobs.yaml.YamlCommand;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
@@ -80,6 +82,56 @@ public class MainCommand {
                                 return Command.SINGLE_SUCCESS;
                             })
                         )
+                .then(Commands.literal("bossbar")
+                        // /jobs bossbar -> toggle your own +xp progress bossbar
+                        .executes(context -> {
+                            if (!(context.getSource().getSender() instanceof Player player)) {
+                                context.getSource().getSender().sendMessage("Usage: /ujobs bossbar <get|set> <player>");
+                                return -1;
+                            }
+                            boolean enabled = !plugin.getApi().isProgressBossBarEnabled(player.getUniqueId());
+                            if (plugin.getApi().setProgressBossBarEnabled(player, enabled)) {
+                                MessageUtil.send(player, plugin.getConfigManager().getMessage(enabled ? "bossbar_enabled" : "bossbar_disabled"));
+                            }
+                            return Command.SINGLE_SUCCESS;
+                        })
+                        // /jobs bossbar get <player>
+                        .then(Commands.literal("get")
+                                .requires(context -> context.getSender().hasPermission("ujobs.admin.bossbar"))
+                                .then(Commands.argument("target", ArgumentTypes.player())
+                                        .executes(context -> {
+                                            final Player target = context.getArgument("target", PlayerSelectorArgumentResolver.class)
+                                                    .resolve(context.getSource()).getFirst();
+                                            boolean enabled = plugin.getApi().isProgressBossBarEnabled(target.getUniqueId());
+                                            MessageUtil.send(context.getSource().getSender(), plugin.getConfigManager().getMessage("bossbar_get"),
+                                                    Placeholder.unparsed("player", target.getName()),
+                                                    Placeholder.unparsed("state", enabled ? "enabled" : "disabled"));
+                                            return Command.SINGLE_SUCCESS;
+                                        })
+                                )
+                        )
+                        // /jobs bossbar set <player> <true|false>
+                        .then(Commands.literal("set")
+                                .requires(context -> context.getSender().hasPermission("ujobs.admin.bossbar"))
+                                .then(Commands.argument("target", ArgumentTypes.player())
+                                        .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                                .executes(context -> {
+                                                    final Player target = context.getArgument("target", PlayerSelectorArgumentResolver.class)
+                                                            .resolve(context.getSource()).getFirst();
+                                                    boolean enabled = BoolArgumentType.getBool(context, "enabled");
+                                                    if (!plugin.getApi().setProgressBossBarEnabled(target, enabled)) {
+                                                        context.getSource().getSender().sendMessage("Player data is not loaded yet for: " + target.getName());
+                                                        return -1;
+                                                    }
+                                                    MessageUtil.send(context.getSource().getSender(), plugin.getConfigManager().getMessage("bossbar_set_other"),
+                                                            Placeholder.unparsed("player", target.getName()),
+                                                            Placeholder.unparsed("state", enabled ? "enabled" : "disabled"));
+                                                    return Command.SINGLE_SUCCESS;
+                                                })
+                                        )
+                                )
+                        )
+                )
                 .then(Commands.literal("addexp")
                         .requires(context -> context.getSender().hasPermission("ujobs.admin.addexp"))
                         .executes(context -> {

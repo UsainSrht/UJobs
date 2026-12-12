@@ -25,7 +25,10 @@ public class PDCStorage implements Storage {
 
     public static final NamespacedKey TAG_JOBS_DATA = new NamespacedKey("ujobs", "jobs_data");
 
-    public static final NamespacedKey TAG_LEVEL = new NamespacedKey("ujobs", "level");
+    // stored on the jobs_data container, only present when the progress bossbar is disabled
+    public static final NamespacedKey TAG_PROGRESS_BOSSBAR_DISABLED = new NamespacedKey("ujobs", "progress_bossbar_disabled");
+
+    public static final NamespacedKey TAG_LEVEL =new NamespacedKey("ujobs", "level");
     public static final NamespacedKey TAG_EXP = new NamespacedKey("ujobs", "exp");
     public static final NamespacedKey TAG_TOTAL_MONEY = new NamespacedKey("ujobs", "total_money");
 
@@ -36,6 +39,10 @@ public class PDCStorage implements Storage {
 
     public PersistentDataContainer serialize(PersistentDataAdapterContext context, PlayerJobData playerJobData) {
         PersistentDataContainer container = context.newPersistentDataContainer();
+
+        if (!playerJobData.isProgressBossBar()) {
+            container.set(TAG_PROGRESS_BOSSBAR_DISABLED, PersistentDataType.BYTE, (byte) 1);
+        }
 
         for (Map.Entry<String, PlayerJobData.JobStats> entry : playerJobData.getJobStats().entrySet()) {
             PlayerJobData.JobStats jobStats = entry.getValue();
@@ -65,6 +72,7 @@ public class PDCStorage implements Storage {
 
     public PlayerJobData deserialize(UUID uuid, PersistentDataContainer pdc) {
         PlayerJobData playerJobData = new PlayerJobData(uuid);
+        playerJobData.setProgressBossBar(!pdc.has(TAG_PROGRESS_BOSSBAR_DISABLED, PersistentDataType.BYTE));
 
         for (NamespacedKey jobKey : pdc.getKeys()) {
             if (!pdc.has(jobKey, PersistentDataType.TAG_CONTAINER)) {

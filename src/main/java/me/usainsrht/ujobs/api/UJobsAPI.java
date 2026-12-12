@@ -71,4 +71,17 @@ public interface UJobsAPI {
     void setLevel(Player player, Job job, int level);
 
     void setLevel(Player player, String jobId, int level);
+
+    /**
+     * Whether the "+xp" progress bossbar is enabled for the player (defaults to true).
+     * Uses cached data, so it only reflects players whose data is loaded (online players).
+     */
+    boolean isProgressBossBarEnabled(UUID uuid);
+
+    /**
+     * Enables or disables the "+xp" progress bossbar for the player. Hides any currently shown bar when disabling.
+     *
+     * @return false if the player's data is not loaded, true if the setting was applied
+     */
+    boolean setProgressBossBarEnabled(Player player, boolean enabled);
 }

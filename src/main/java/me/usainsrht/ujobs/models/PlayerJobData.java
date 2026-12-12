@@ -11,6 +11,9 @@ import java.util.concurrent.ConcurrentHashMap;
 public class PlayerJobData {
     private final UUID uuid;
     private final Map<String, JobStats> jobStats;
+    /** Whether the "+xp" progress bossbar is shown to this player. */
+    @Setter
+    private volatile boolean progressBossBar = true;
 
     public PlayerJobData(UUID playerId) {
         this.uuid = playerId;

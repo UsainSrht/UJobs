@@ -58,8 +58,21 @@ public class JobPlaceholders extends PlaceholderExpansion {
     * ujobs_leaderboard_level_<job>_<position>   - Player level at position in job leaderboard          - 31
     * */
 
+    // ujobs_bossbar                - whether your +xp progress bossbar is enabled   - true
+    // ujobs_bossbar_<player name>  - the same for another online player            - false
+
     @Override
     public String onRequest(OfflinePlayer player, @NotNull String params) {
+        if (params.equalsIgnoreCase("bossbar")) {
+            if (player == null) return null;
+            return String.valueOf(plugin.getApi().isProgressBossBarEnabled(player.getUniqueId()));
+        }
+        if (params.regionMatches(true, 0, "bossbar_", 0, 8)) {
+            org.bukkit.entity.Player other = plugin.getServer().getPlayerExact(params.substring(8));
+            if (other == null) return null;
+            return String.valueOf(plugin.getApi().isProgressBossBarEnabled(other.getUniqueId()));
+        }
+
         if (params.equalsIgnoreCase("weekly_job_name") || params.equalsIgnoreCase("weekly_job_displayname") || params.equalsIgnoreCase("weekly_job_legacydisplayname")
                 || params.equalsIgnoreCase("weeklyjob_name") || params.equalsIgnoreCase("weeklyjob_displayname") || params.equalsIgnoreCase("weeklyjob_legacydisplayname")) {
             Job weeklyJob = plugin.getJobManager().getWeeklyJob();
