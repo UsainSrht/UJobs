@@ -2,10 +2,12 @@ package me.usainsrht.ujobs.models;
 
 import lombok.Getter;
 import me.usainsrht.ujobs.UJobsPlugin;
+import me.usainsrht.itemapi.itemtext.ItemText;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import org.bukkit.Material;
 import org.bukkit.entity.EntityType;
+import org.bukkit.inventory.ItemStack;
 
 import java.util.Locale;
 
@@ -29,11 +31,12 @@ public class JobInfoLine {
         Component parsed;
         if (action instanceof EntityAction) {
             EntityType entityType = EntityType.valueOf(value.toUpperCase(Locale.ROOT));
-            parsed = Component.translatable(entityType);
+            parsed = ItemText.format(entityType);
         } else if (action instanceof MaterialAction) {
             String numbersRemoved = value.replaceAll("\\d+", "");
             Material material = Material.matchMaterial(numbersRemoved);
-            if (material != null) parsed = Component.translatable(material);
+            if (material != null && material.isItem()) parsed = ItemText.format(new ItemStack(material));
+            else if (material != null) parsed = Component.translatable(material);
             else parsed = Component.text(value);
         } else if (action instanceof SpecialAction) {
             String configValue = UJobsPlugin.instance.getConfig().getString("special_values." + value);

@@ -50,6 +50,10 @@
                             <pattern>space.arim.morepaperlib</pattern>
                             <shadedPattern>me.usainsrht.ujobs.morepaperlib</shadedPattern>
                         </relocation>
+                        <relocation>
+                            <pattern>me.usainsrht.itemapi</pattern>
+                            <shadedPattern>me.usainsrht.ujobs.libs.itemapi</shadedPattern>
+                        </relocation>
                     </relocations>
                 </configuration>
                 <executions>
@@ -162,6 +166,12 @@
             <artifactId>postgresql</artifactId>
             <version>42.7.8</version>
             <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>me.usainsrht.itemapi</groupId>
+            <artifactId>itemtext</artifactId>
+            <version>1.0.15</version>
+            <scope>compile</scope>
         </dependency>
         <dependency>
             <groupId>org.bstats</groupId>
