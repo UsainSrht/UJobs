@@ -60,6 +60,8 @@ public class LeaderboardGUI implements JobGUI {
 
         // Fill with job items
         fill();
+
+        refreshWhenNamesLoaded();
     }
 
     private void addNavigationButtons(int rows) {
@@ -120,6 +122,44 @@ public class LeaderboardGUI implements JobGUI {
         }
     }
 
+    /** Names that were not cached yet show as plain names, rebuild the list items once they are loaded. */
+    private void refreshWhenNamesLoaded() {
+        int listAmount = plugin.getConfig().getInt("leaderboard.list_in_lore", 10);
+        int maxTop = plugin.getConfig().getInt("leaderboard.calculate_top", 100);
+        Set<UUID> uuids = new HashSet<>();
+        for (Job job : plugin.getJobManager().getJobs().values()) {
+            UUID[] top = plugin.getLeaderboardManager().getTopPlayersSnapshot(job);
+            for (int i = 0; i < top.length && i < Math.min(maxTop, listAmount); i++) {
+                if (top[i] != null) uuids.add(top[i]);
+            }
+        }
+        var future = plugin.getDisplayNameManager().preload(uuids);
+        if (future.isDone()) return;
+        future.thenRun(() -> {
+            Player viewer = Bukkit.getPlayer(viewerUuid);
+            if (viewer == null) return;
+            try {
+                plugin.getMorePaperLib().scheduling().entitySpecificScheduler(viewer).run(this::refreshItems, () -> { });
+            } catch (RuntimeException ignored) {
+                // plugin disabled
+            }
+        });
+    }
+
+    /** Rebuilds the job items, keeping how far each one was scrolled. */
+    private void refreshItems() {
+        for (int slot = 0; slot < inventory.getSize(); slot++) {
+            ItemStack item = inventory.getItem(slot);
+            if (item == null || !item.hasItemMeta()) continue;
+            var pdc = item.getItemMeta().getPersistentDataContainer();
+            String jobId = pdc.get(jobKey, PersistentDataType.STRING);
+            Integer min = pdc.get(minKey, PersistentDataType.INTEGER);
+            Job job = jobId == null ? null : plugin.getJobManager().getJobs().get(jobId);
+            if (job == null || min == null) continue;
+            inventory.setItem(slot, createJobLeaderboardItem(job, min));
+        }
+    }
+
     private ItemStack createJobLeaderboardItem(Job job, int min) {
         if (job == null) {
             return new ItemStack(Material.BARRIER);
@@ -159,12 +199,12 @@ public class LeaderboardGUI implements JobGUI {
         for (int s = 1; s <= listAmount; s++) {
             int r = (s + min) - 2;
 
-            String playerName = "?";
+            Component playerName = Component.text("?");
             String level = "?";
 
             if (topPlayers != null && r < topPlayers.length && topPlayers[r] != null) {
                 UUID playerUuid = topPlayers[r];
-                playerName = plugin.getLeaderboardManager().getPlayerName(playerUuid);
+                playerName = plugin.getDisplayNameManager().get(playerUuid);
 
                 PlayerLeaderboardData leaderboardData = plugin.getLeaderboardManager().getPlayerData(playerUuid);
                 if (leaderboardData != null && leaderboardData.getLeaderboardStats().containsKey(job)) {
@@ -173,7 +213,7 @@ public class LeaderboardGUI implements JobGUI {
             }
 
             placeholderSet.add(Formatter.number(s + "_position", r+1));
-            placeholderSet.add(Placeholder.unparsed(s + "_displayname", playerName));
+            placeholderSet.add(Placeholder.component(s + "_displayname", playerName));
             placeholderSet.add(Placeholder.unparsed(s + "_level", level));
         }
 

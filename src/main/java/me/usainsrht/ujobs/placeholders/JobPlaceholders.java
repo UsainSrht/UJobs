@@ -4,6 +4,7 @@ import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import me.usainsrht.ujobs.UJobsPlugin;
 import me.usainsrht.ujobs.models.Job;
 import me.usainsrht.ujobs.models.PlayerJobData;
+import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -56,10 +57,19 @@ public class JobPlaceholders extends PlaceholderExpansion {
     *
     * ujobs_leaderboard_name_<job>_<position>    - Player name at position in job leaderboard           - UsainSrht
     * ujobs_leaderboard_level_<job>_<position>   - Player level at position in job leaderboard          - 31
+    * ujobs_leaderboard_displayname_<job>_<position>       - Formatted displayname (minimessage)         - <red>UsainSrht
+    * ujobs_leaderboard_legacydisplayname_<job>_<position> - Formatted displayname (legacy colors)       - \u00a7cUsainSrht
+    * ujobs_displayname / ujobs_legacydisplayname          - Formatted displayname of the player          - <red>UsainSrht
     * */
 
     // ujobs_bossbar                - whether your +xp progress bossbar is enabled   - true
     // ujobs_bossbar_<player name>  - the same for another online player            - false
+
+    /** Non-blocking, a name that is not loaded yet is the plain name until it is (see DisplayNameManager). */
+    private String serializeDisplayName(UUID uuid, boolean legacy) {
+        Component displayName = plugin.getDisplayNameManager().get(uuid);
+        return legacy ? LegacyComponentSerializer.legacySection().serialize(displayName) : plugin.getMiniMessage().serialize(displayName);
+    }
 
     @Override
     public String onRequest(OfflinePlayer player, @NotNull String params) {
@@ -71,6 +81,12 @@ public class JobPlaceholders extends PlaceholderExpansion {
             org.bukkit.entity.Player other = plugin.getServer().getPlayerExact(params.substring(8));
             if (other == null) return null;
             return String.valueOf(plugin.getApi().isProgressBossBarEnabled(other.getUniqueId()));
+        }
+
+        // ujobs_displayname / ujobs_legacydisplayname - the player's formatted display name (works offline too)
+        if (params.equalsIgnoreCase("displayname") || params.equalsIgnoreCase("legacydisplayname")) {
+            if (player == null) return null;
+            return serializeDisplayName(player.getUniqueId(), params.equalsIgnoreCase("legacydisplayname"));
         }
 
         if (params.equalsIgnoreCase("weekly_job_name") || params.equalsIgnoreCase("weekly_job_displayname") || params.equalsIgnoreCase("weekly_job_legacydisplayname")
@@ -133,6 +149,8 @@ public class JobPlaceholders extends PlaceholderExpansion {
             if (param[1].equalsIgnoreCase("name")) {
                 OfflinePlayer lbPlayer = plugin.getServer().getOfflinePlayer(target);
                 return lbPlayer.getName();
+            } else if (param[1].equalsIgnoreCase("displayname") || param[1].equalsIgnoreCase("legacydisplayname")) {
+                return serializeDisplayName(target, param[1].equalsIgnoreCase("legacydisplayname"));
             } else if (param[1].equalsIgnoreCase("level")) {
                 return String.valueOf(plugin.getLeaderboardManager().getLevel(target, job));
             }

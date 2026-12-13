@@ -46,6 +46,7 @@ public final class UJobsPlugin extends JavaPlugin {
     private ConfigManager configManager;
     private JobManager jobManager;
     private LeaderboardManager leaderboardManager;
+    private DisplayNameManager displayNameManager;
     private JobGUIManager guiManager;
     private BossBarManager bossBarManager;
     private NPCManager npcManager;
@@ -143,6 +144,7 @@ public final class UJobsPlugin extends JavaPlugin {
             this.configManager = new ConfigManager(this);
             this.jobManager = new JobManager(this);
             this.leaderboardManager = new LeaderboardManager(this);
+            this.displayNameManager = new DisplayNameManager(this);
             this.bossBarManager = new BossBarManager(this);
             this.guiManager = new JobGUIManager(this);
             this.npcManager = new NPCManager(this);
@@ -152,6 +154,7 @@ public final class UJobsPlugin extends JavaPlugin {
             jobManager.loadJobs();
             leaderboardManager.load(configManager.getLeaderboardConfig());
             leaderboardManager.validateAndFixLeaderboard();
+            displayNameManager.reload();
 
             getLogger().info("All managers initialized successfully!");
         } catch (Exception e) {
@@ -299,6 +302,10 @@ public final class UJobsPlugin extends JavaPlugin {
         if (getServer().getPluginManager().isPluginEnabled("PlaceholderAPI")) {
             new JobPlaceholders(this).register();
         }
+        if (getServer().getPluginManager().isPluginEnabled("MiniPlaceholders")) {
+            me.usainsrht.ujobs.hooks.MiniPlaceholdersExpansion.register(this);
+        }
+        displayNameManager.preloadLeaderboards();
     }
 
     private void startLeaderboardTimer() {

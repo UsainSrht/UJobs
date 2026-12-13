@@ -2,6 +2,17 @@
 # players can turn theirs off with /jobs bossbar or the button in /jobs gui.
 progress_bossbars: true
 
+# how players are shown everywhere (gui, chat messages, placeholders, holograms), online or offline.
+# minimessage, miniplaceholders work too. tags:
+#   <displayname>            the player display name (plain name when offline)
+#   <name>                   plain name
+#   <uuid>                   uuid, handy as an argument: <someexpansion_tag:<uuid>>
+#   <scchatuser_displayname> SCChat displayname, loaded async (works for offline players too, needs SCChat)
+# example: "<scchatuser_displayname>"
+player_displayname_format: "<displayname>"
+# how long a loaded displayname is reused before it is refreshed in the background
+player_displayname_cache_seconds: 30
+
 # data storage backend
 storage:
   # supported values: pdc, sqlite, mysql, postgresql
@@ -153,8 +164,8 @@ messages:
   reload: "<green>reloaded!"
   bossbar_enabled: "<green>XP bossbar enabled."
   bossbar_disabled: "<red>XP bossbar disabled."
-  bossbar_get: "<gray><player>'s XP bossbar is <state>."
-  bossbar_set_other: "<gray>Set <player>'s XP bossbar to <state>."
+  bossbar_get: "<gray><displayname><gray>'s XP bossbar is <state>."
+  bossbar_set_other: "<gray>Set <displayname><gray>'s XP bossbar to <state>."
   page_turn:
     sound: item.book.page_turn
   leaderboard_take_lead:

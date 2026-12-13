@@ -487,7 +487,12 @@ public class LeaderboardManager {
 
         if (change != null) {
             final PositionChange finalChange = change;
-            runOnGlobalThread(() -> notifyPositionChange(finalChange), () -> { });
+            List<UUID> involved = new ArrayList<>();
+            involved.add(finalChange.uuid);
+            if (finalChange.opponent != null) involved.add(finalChange.opponent);
+            // load the formatted names first (async), then send the messages on the global thread
+            plugin.getDisplayNameManager().preload(involved)
+                    .whenComplete((ignored, error) -> runOnGlobalThread(() -> notifyPositionChange(finalChange), () -> { }));
         }
     }
 
@@ -502,7 +507,7 @@ public class LeaderboardManager {
         String playerName = getPlayerName(uuid);
         Player onlinePlayer = Bukkit.getPlayer(uuid);
         Set<TagResolver> placeholderSet = new HashSet<>();
-        placeholderSet.add(Placeholder.component("displayname", onlinePlayer != null ? onlinePlayer.displayName() : Component.text(playerName)));
+        placeholderSet.add(Placeholder.component("displayname", plugin.getDisplayNameManager().get(uuid)));
         placeholderSet.add(Placeholder.unparsed("name", playerName));
         placeholderSet.add(Formatter.number("level", level));
         placeholderSet.add(Formatter.number("position", newPos + 1));
@@ -518,7 +523,7 @@ public class LeaderboardManager {
             String opponentName = getPlayerName(opponent);
             opponentOnline = Bukkit.getPlayer(opponent);
             try {
-                Component opponentDisplayName = opponentOnline != null ? opponentOnline.displayName() : Component.text(opponentName);
+                Component opponentDisplayName = plugin.getDisplayNameManager().get(opponent);
                 placeholderSet.add(Placeholder.component("opponent_displayname", opponentDisplayName));
                 placeholderSet.add(Placeholder.unparsed("opponent_name", opponentName));
                 parsedOpponentDisplayName = true;

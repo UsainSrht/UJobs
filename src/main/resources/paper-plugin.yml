@@ -41,6 +41,16 @@ dependencies:
       join-classpath: true
 
 
+    MiniPlaceholders:
+      required: false
+      load: BEFORE
+      join-classpath: true
+
+    SCChat:
+      required: false
+      load: BEFORE
+      join-classpath: true
+
     UTimber:
       required: false
       load: BEFORE

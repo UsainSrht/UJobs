@@ -23,6 +23,9 @@ public class JoinListener implements Listener {
         if (plugin.getLeaderboardManager() != null) {
             plugin.getLeaderboardManager().cachePlayerName(uuid, player.getName());
         }
+        if (plugin.getDisplayNameManager() != null) {
+            plugin.getDisplayNameManager().load(uuid);
+        }
         plugin.getStorage().load(uuid);
     }
 

@@ -45,6 +45,8 @@ public class MainCommand {
                         .executes(context -> {
                             plugin.getConfigManager().reload();
                             plugin.getJobManager().loadJobs();
+            plugin.getDisplayNameManager().reload();
+            plugin.getDisplayNameManager().preloadLeaderboards();
 
                             MessageUtil.send(context.getSource().getSender(), plugin.getConfigManager().getMessage("reload"));
 
@@ -105,6 +107,7 @@ public class MainCommand {
                                             boolean enabled = plugin.getApi().isProgressBossBarEnabled(target.getUniqueId());
                                             MessageUtil.send(context.getSource().getSender(), plugin.getConfigManager().getMessage("bossbar_get"),
                                                     Placeholder.unparsed("player", target.getName()),
+                                                    Placeholder.component("displayname", plugin.getDisplayNameManager().get(target.getUniqueId())),
                                                     Placeholder.unparsed("state", enabled ? "enabled" : "disabled"));
                                             return Command.SINGLE_SUCCESS;
                                         })
@@ -125,6 +128,7 @@ public class MainCommand {
                                                     }
                                                     MessageUtil.send(context.getSource().getSender(), plugin.getConfigManager().getMessage("bossbar_set_other"),
                                                             Placeholder.unparsed("player", target.getName()),
+                                                    Placeholder.component("displayname", plugin.getDisplayNameManager().get(target.getUniqueId())),
                                                             Placeholder.unparsed("state", enabled ? "enabled" : "disabled"));
                                                     return Command.SINGLE_SUCCESS;
                                                 })

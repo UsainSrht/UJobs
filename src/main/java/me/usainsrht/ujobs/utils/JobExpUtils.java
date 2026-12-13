@@ -162,6 +162,7 @@ public class JobExpUtils {
         if (message != null) {
             MessageUtil.send(player, message,
                     Placeholder.unparsed("player", player.getName()),
+                    Placeholder.component("displayname", plugin.getDisplayNameManager().get(player.getUniqueId())),
                     Formatter.number("level", newLevel));
         }
 
