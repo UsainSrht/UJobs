@@ -93,13 +93,13 @@ public class JobPlaceholders extends PlaceholderExpansion {
                 || params.equalsIgnoreCase("weeklyjob_name") || params.equalsIgnoreCase("weeklyjob_displayname") || params.equalsIgnoreCase("weeklyjob_legacydisplayname")) {
             Job weeklyJob = plugin.getJobManager().getWeeklyJob();
             if (weeklyJob == null) return "";
-            if (params.endsWith("name")) {
-                return PlainTextComponentSerializer.plainText().serialize(weeklyJob.getName());
+            // check the longer suffixes first: "displayname" and "legacydisplayname" also end with "name"
+            if (params.endsWith("legacydisplayname")) {
+                return LegacyComponentSerializer.legacySection().serialize(weeklyJob.getName());
             } else if (params.endsWith("displayname")) {
-                if (params.endsWith("legacydisplayname")) {
-                    return LegacyComponentSerializer.legacySection().serialize(weeklyJob.getName());
-                }
                 return plugin.getMiniMessage().serialize(weeklyJob.getName());
+            } else {
+                return PlainTextComponentSerializer.plainText().serialize(weeklyJob.getName());
             }
         }
 

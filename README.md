@@ -35,7 +35,7 @@ mvn clean package
 
 Output jar:
 
-- `target/UJobs-1.0.6.jar`
+- `target/UJobs-<version>.jar`
 
 ## Addon API
 

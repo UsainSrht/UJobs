@@ -45,8 +45,8 @@ public class MainCommand {
                         .executes(context -> {
                             plugin.getConfigManager().reload();
                             plugin.getJobManager().loadJobs();
-            plugin.getDisplayNameManager().reload();
-            plugin.getDisplayNameManager().preloadLeaderboards();
+                            plugin.getDisplayNameManager().reload();
+                            plugin.getDisplayNameManager().preloadLeaderboards();
 
                             MessageUtil.send(context.getSource().getSender(), plugin.getConfigManager().getMessage("reload"));
 

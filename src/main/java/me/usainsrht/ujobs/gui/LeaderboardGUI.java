@@ -229,7 +229,7 @@ public class LeaderboardGUI implements JobGUI {
 
         if (viewerLeaderboardData != null && viewerLeaderboardData.getLeaderboardStats().containsKey(job)) {
             int position = viewerLeaderboardData.getLeaderboardStats().get(job).getPosition();
-            viewerPosition = position == -1 ? "+" + maxTop : String.valueOf(position);
+            viewerPosition = position == -1 ? "+" + maxTop : String.valueOf(position + 1);
             viewerLevel = String.valueOf(viewerLeaderboardData.getLeaderboardStats().get(job).getLevel());
         }
 
